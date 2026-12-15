@@ -1,0 +1,19 @@
+name: Validate build
+
+on:
+  push:
+    branches: ['validate/**']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: ./scripts/build-app.sh release
+      - run: .build/release/cloudglide-tests
