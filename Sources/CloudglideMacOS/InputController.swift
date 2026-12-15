@@ -428,29 +428,22 @@ public actor MacOSInputController: DesktopToolExecutor {
         }
     }
 
-    /// Moves the real pointer along the shared trajectory at roughly 120 Hz, finishing on the exact
-    /// target, then confirms WindowServer reports the cursor there. This is the only place that
-    /// moves the pointer ahead of a press, so the motion always completes before input is sent.
+    /// Moves the real pointer along the shared trajectory, finishing on the exact target, then
+    /// confirms WindowServer reports the cursor there. This is the only place that moves the
+    /// pointer ahead of a press, so the motion always completes before input is sent.
     private func glidePointer(to target: CGPoint) async throws {
         try Task.checkCancellation()
-        let destination = Point2D(x: target.x, y: target.y)
         let current = CGEvent(source: nil)?.location ?? target
         let glide = PointerGlide(
             start: Point2D(x: current.x, y: current.y),
-            target: destination,
+            target: Point2D(x: target.x, y: target.y),
             displays: Self.activeDisplayBounds(),
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         )
-        let clock = ContinuousClock()
-        let began = clock.now
-        while true {
-            try Task.checkCancellation()
-            let elapsed = clock.now - began
-            let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-            let point = glide.position(at: seconds)
-            postMouse(type: .mouseMoved, at: CGPoint(x: point.x, y: point.y), button: .left)
-            if glide.isFinished(at: seconds) { break }
-            try await Task.sleep(for: .microseconds(8_333), tolerance: .microseconds(500))
+        if glide.animates {
+            try await PointerGlideRunner(glide: glide, source: eventSource).run()
+        } else {
+            postMouse(type: .mouseMoved, at: target, button: .left)
         }
         try await confirmPointer(at: target, repostIfMissing: true)
     }
@@ -722,5 +715,67 @@ public actor MacOSInputController: DesktopToolExecutor {
             "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
         ]
         return map[normalized]
+    }
+}
+
+/// Delivers a glide's pointer samples from a dedicated user-interactive thread.
+///
+/// Swift concurrency sleeps are coalesced aggressively (about 35 ms per step was measured on a
+/// macOS 26 runner), which turns a 150 ms glide into four visible jumps. A dedicated thread keeps
+/// the cadence near the display rate, and each sample is computed from elapsed time, so a late
+/// wake skips ahead rather than slowing the motion. The final sample is always the target.
+private final class PointerGlideRunner: @unchecked Sendable {
+    private static let frameNanoseconds: UInt64 = 8_333_333
+
+    private let glide: PointerGlide
+    private let source: CGEventSource?
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init(glide: PointerGlide, source: CGEventSource?) {
+        self.glide = glide
+        self.source = source
+    }
+
+    func run() async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let thread = Thread { [self] in
+                    continuation.resume(with: Result { try deliver() })
+                }
+                thread.qualityOfService = .userInteractive
+                thread.name = "Cloudglide pointer glide"
+                thread.start()
+            }
+        } onCancel: {
+            lock.withLock { cancelled = true }
+        }
+    }
+
+    private func deliver() throws {
+        let began = DispatchTime.now().uptimeNanoseconds
+        var frame: UInt64 = 0
+        while true {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsed = Double(now - began) / 1e9
+            post(glide.position(at: elapsed))
+            if glide.isFinished(at: elapsed) { return }
+            frame = max(frame + 1, (now - began) / Self.frameNanoseconds + 1)
+            let next = began + frame * Self.frameNanoseconds
+            let current = DispatchTime.now().uptimeNanoseconds
+            if next > current {
+                Thread.sleep(forTimeInterval: Double(next - current) / 1e9)
+            }
+        }
+    }
+
+    private func post(_ point: Point2D) {
+        guard let event = CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
+                                  mouseCursorPosition: CGPoint(x: point.x, y: point.y), mouseButton: .left) else {
+            return
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: MacOSInputController.syntheticEventMarker)
+        event.post(tap: .cghidEventTap)
     }
 }
