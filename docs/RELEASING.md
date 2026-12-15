@@ -4,11 +4,11 @@ Merge small, reviewed changes into `main` as they become ready. Collect their us
 
 ## When to ship
 
-Review the queue every two weeks. **Hold the release unless all three conditions are met.**
+Aim for a release every 3 days when enough improvements are ready. Review the queue as changes land. If a candidate needs more time, publish as soon as it meets all three conditions. There is no need to wait for another cycle.
 
 | Condition | Minimum for a normal stable release |
 | --- | --- |
-| Time | 14 full days since the last stable release on GitHub, including any hotfix |
+| Time | 3 full days (72 hours) since the last stable release on GitHub, including any hotfix |
 | Value | 3 distinct, verified improvements for users, including at least 1 new capability, fix for a broken workflow, or measured reliability or performance improvement |
 | Stability | Observe the final signed and stapled DMG for at least 24 hours. Run the smoke tests at the start and end of that window. All required checks must pass with zero unresolved blockers. |
 
@@ -16,7 +16,7 @@ Count outcomes once. A fix for duplicate processes after restart counts as one i
 
 Documentation, refactoring, CI, test additions, dependency bumps and cosmetic tweaks alone do not count. Group related polish under the feature it improves. Do not split work to hit the threshold. If a review ends with two improvements, carry both forward. There is no publication deadline.
 
-The two clocks can overlap. For a normal release, the earliest publication time is the later of the previous stable release plus 14 days and the start of candidate testing plus 24 hours. Use UTC for both.
+The 24 hours of testing can run within the 72 hours between releases. Use the later of the two deadlines in UTC. For example, after a Monday release at 12:00 UTC, a candidate tested from Wednesday at 12:00 UTC can ship on Thursday at 12:00 UTC if all checks pass.
 
 ### Urgent fixes
 
@@ -24,7 +24,7 @@ An urgent patch can ship for **one confirmed, high-impact failure in a public bu
 
 Record the affected versions, evidence, impact, workaround, reason to ship early and maintainer approval. Keep sensitive details private. Start from the affected stable tag and include only the fix and its regression coverage. Bring the fix back to `main` and remove any duplicate queue entry. Keep unrelated work in Unreleased.
 
-Only the 14-day interval, three-improvement threshold and 24-hour observation period may be waived. The regression must be reproducible before the fix and pass afterward. All remaining checks still apply. The next normal interval starts at publication of the patch.
+Only the 72-hour interval, three-improvement threshold and 24-hour observation period may be waived. The regression must be reproducible before the fix and pass afterward. All remaining checks still apply. The next normal interval starts at publication of the patch.
 
 ## What blocks publication
 

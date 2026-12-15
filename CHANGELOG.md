@@ -6,7 +6,10 @@ See the [release policy](docs/RELEASING.md) for the criteria for publishing a st
 
 ### Fixed
 
-- Let the previous app finish cleanup after a restart or update to prevent a second copy from staying open. [#2](https://github.com/zqkra/cloudglide/pull/2)
+- Wait for the previous copy to finish shutting down before the next one takes over shortcuts and storage after a restart or update. [#2](https://github.com/zqkra/cloudglide/pull/2) [#3](https://github.com/zqkra/cloudglide/pull/3)
+- Keep setup on the Permissions step when opening macOS settings. [#3](https://github.com/zqkra/cloudglide/pull/3)
+- Stop the active OpenAI task when its saved API key is removed and distinguish authentication errors from billing and rate limits. [#3](https://github.com/zqkra/cloudglide/pull/3)
+- Cancel pending Codex and ACP connections on interruption and handle an agent disconnecting during startup. [#3](https://github.com/zqkra/cloudglide/pull/3)
 
 ## [0.6.0](https://github.com/zqkra/cloudglide/releases/tag/v0.6.0) · 2026-12-15
 

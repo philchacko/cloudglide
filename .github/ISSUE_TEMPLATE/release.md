@@ -29,7 +29,7 @@ List each independent outcome with its PR and a reproducible check. Add rows as 
 | | | |
 | | | |
 
-- [ ] Normal release meets the time, value and stability minimums, **or** an urgent fix has an approved exception with impact, affected versions and before/after evidence.
+- [ ] Confirm 72 hours since the last stable release, 3 verified improvements and 24 hours of final DMG testing. The two time windows may overlap. For an urgent fix, link the approved exception with impact, affected versions and before/after evidence.
 
 ## Before publication
 
