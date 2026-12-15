@@ -15,9 +15,10 @@ enum VoiceModelDownloadTests {
 
     @MainActor
     private static func downloadsOffTheMainThread() async throws {
-        let (directory, configuration) = try setUp(payload: payload(32 << 20), chunkDelay: 0.0005)
+        let data = payload(32 << 20)
+        let (directory, configuration) = try setUp(payload: data, chunkDelay: 0.0005)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let model = option(StubModelProtocol.payload)
+        let model = option(data)
         let progress = ProgressLog()
 
         var longestStall = 0.0
@@ -39,7 +40,7 @@ enum VoiceModelDownloadTests {
         }
         longestStall = max(longestStall, MonotonicTime.now() - last)
 
-        try expectEqual(try Data(contentsOf: url), StubModelProtocol.payload)
+        try expectEqual(try Data(contentsOf: url), data)
         try expect(!FileManager.default.fileExists(atPath: url.appendingPathExtension("part").path))
         try expect(!progress.sawMainThread, "Progress must be reported off the main thread")
         try expect(progress.values.count > 10 && progress.values == progress.values.sorted(), "Progress must advance monotonically")
@@ -214,6 +215,7 @@ enum VoiceModelDownloadTests {
             isDefault: false, supportedLanguages: ["en"])
     }
 
+    @discardableResult
     private static func withDeadline<T: Sendable>(_ seconds: Double, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { group in
             group.addTask { try await operation() }
