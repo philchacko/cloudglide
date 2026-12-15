@@ -7,8 +7,10 @@ enum VoiceModelDownloadTests {
     static func runAll() async throws {
         try await downloadsOffTheMainThread()
         try await resumesPartialDownload()
+        try await reusesCompletePartialFile()
         try await rejectsBadResponses()
         try await cancellationKeepsPartialFile()
+        try await cancelledBeforeStartFinishes()
     }
 
     @MainActor
@@ -20,8 +22,8 @@ enum VoiceModelDownloadTests {
 
         var longestStall = 0.0
         var beats = 0
+        var last = MonotonicTime.now()
         let heartbeat = Task { @MainActor in
-            var last = MonotonicTime.now()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000)
                 let now = MonotonicTime.now()
@@ -30,9 +32,12 @@ enum VoiceModelDownloadTests {
                 beats += 1
             }
         }
-        let url = try await VoiceModelDownloader.download(model, to: directory.appendingPathComponent(model.fileName),
-                                                          configuration: configuration) { progress.record($0) }
-        heartbeat.cancel()
+        defer { heartbeat.cancel() }
+        let url = try await withDeadline(30) {
+            try await VoiceModelDownloader.download(model, to: directory.appendingPathComponent(model.fileName),
+                                                    configuration: configuration) { progress.record($0) }
+        }
+        longestStall = max(longestStall, MonotonicTime.now() - last)
 
         try expectEqual(try Data(contentsOf: url), StubModelProtocol.payload)
         try expect(!FileManager.default.fileExists(atPath: url.appendingPathExtension("part").path))
@@ -50,10 +55,37 @@ enum VoiceModelDownloadTests {
         let destination = directory.appendingPathComponent(model.fileName)
         try data.prefix(1_500_000).write(to: destination.appendingPathExtension("part"))
 
-        try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+        try await withDeadline(30) {
+            try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+        }
         try expectEqual(try Data(contentsOf: destination), data)
-        try expectEqual(StubModelProtocol.lastRange, "bytes=1500000-")
-        try expectEqual(StubModelProtocol.servedBytes, data.count - 1_500_000)
+        try expectEqual(StubModelProtocol.state.ranges, ["bytes=1500000-"])
+        try expectEqual(StubModelProtocol.state.served, data.count - 1_500_000)
+    }
+
+    private static func reusesCompletePartialFile() async throws {
+        let data = payload(1 << 20)
+        let (directory, configuration) = try setUp(payload: data)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = option(data)
+        let destination = directory.appendingPathComponent(model.fileName)
+        try data.write(to: destination.appendingPathExtension("part"))
+
+        try await withDeadline(30) {
+            try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+        }
+        try expectEqual(try Data(contentsOf: destination), data)
+        try expectEqual(StubModelProtocol.state.requests, 0, "A verified complete partial file must not be downloaded again")
+
+        var corrupt = data
+        corrupt[0] ^= 0xFF
+        try corrupt.write(to: destination.appendingPathExtension("part"))
+        try FileManager.default.removeItem(at: destination)
+        try await withDeadline(30) {
+            try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+        }
+        try expectEqual(try Data(contentsOf: destination), data)
+        try expectEqual(StubModelProtocol.state.ranges, [nil], "A corrupt complete partial file must be downloaded from scratch")
     }
 
     private static func rejectsBadResponses() async throws {
@@ -61,22 +93,48 @@ enum VoiceModelDownloadTests {
         let (directory, configuration) = try setUp(payload: data)
         defer { try? FileManager.default.removeItem(at: directory) }
         let destination = directory.appendingPathComponent("model.gguf")
+        let partial = destination.appendingPathExtension("part")
+        func download(_ model: LocalVoiceModelOption) async throws {
+            try await withDeadline(30) {
+                try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+            }
+        }
 
         do {
-            try await VoiceModelDownloader.download(option(data, sha256: String(repeating: "0", count: 64)),
-                                                    to: destination, configuration: configuration) { _ in }
+            try await download(option(data, sha256: String(repeating: "0", count: 64)))
             throw TestFailure(message: "A corrupt model was accepted")
         } catch VoiceModelDownloadError.checksumMismatch {}
         try expect(!FileManager.default.fileExists(atPath: destination.path))
-        try expect(!FileManager.default.fileExists(atPath: destination.appendingPathExtension("part").path))
+        try expect(!FileManager.default.fileExists(atPath: partial.path))
 
-        StubModelProtocol.status = 404
+        try data.prefix(1000).write(to: partial)
+        StubModelProtocol.state.status = 503
         do {
-            try await VoiceModelDownloader.download(option(data), to: destination, configuration: configuration) { _ in }
+            try await download(option(data))
             throw TestFailure(message: "An HTTP error was accepted")
         } catch VoiceModelDownloadError.httpStatus(let status) {
-            try expectEqual(status, 404)
+            try expectEqual(status, 503)
         }
+        try expect(!FileManager.default.fileExists(atPath: destination.path))
+        try expect(FileManager.default.fileExists(atPath: partial.path), "A transient HTTP error must keep the resumable prefix")
+
+        StubModelProtocol.state.status = 416
+        do {
+            try await download(option(data))
+            throw TestFailure(message: "An unsatisfiable range was accepted")
+        } catch VoiceModelDownloadError.httpStatus(let status) {
+            try expectEqual(status, 416)
+        }
+        try expect(!FileManager.default.fileExists(atPath: partial.path), "An unsatisfiable range must discard the prefix")
+
+        StubModelProtocol.state.status = 200
+        StubModelProtocol.state.rangeSkew = 10
+        try data.prefix(1000).write(to: partial)
+        do {
+            try await download(option(data))
+            throw TestFailure(message: "A mismatched Content-Range was appended")
+        } catch VoiceModelDownloadError.invalidRange {}
+        try expect(!FileManager.default.fileExists(atPath: partial.path), "A mismatched range must discard the prefix")
         try expect(!FileManager.default.fileExists(atPath: destination.path))
     }
 
@@ -91,10 +149,14 @@ enum VoiceModelDownloadTests {
         let task = Task {
             try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { started.record($0) }
         }
-        while started.values.count < 3 { try await Task.sleep(nanoseconds: 2_000_000) }
+        let deadline = MonotonicTime.now() + 10
+        while started.values.count < 3 && MonotonicTime.now() < deadline {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        try expect(started.values.count >= 3, "Download did not start")
         task.cancel()
         do {
-            _ = try await task.value
+            _ = try await withDeadline(10) { try await task.value }
             throw TestFailure(message: "A cancelled download completed")
         } catch is CancellationError {}
         let partial = destination.appendingPathExtension("part")
@@ -102,19 +164,37 @@ enum VoiceModelDownloadTests {
         try expect(kept > 0 && kept < data.count, "Cancelled download must keep its partial file")
         try expect(!FileManager.default.fileExists(atPath: destination.path))
 
-        StubModelProtocol.chunkDelay = 0
-        StubModelProtocol.servedBytes = 0
-        try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+        StubModelProtocol.state.chunkDelay = 0
+        StubModelProtocol.state.ranges = []
+        try await withDeadline(30) {
+            try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+        }
         try expectEqual(try Data(contentsOf: destination), data)
-        try expectEqual(StubModelProtocol.servedBytes, data.count - kept)
+        try expectEqual(StubModelProtocol.state.ranges, ["bytes=\(kept)-"])
+    }
+
+    private static func cancelledBeforeStartFinishes() async throws {
+        let data = payload(1 << 20)
+        let (directory, configuration) = try setUp(payload: data)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = option(data)
+        let destination = directory.appendingPathComponent(model.fileName)
+
+        for _ in 0..<50 {
+            let task = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+            }
+            do {
+                _ = try await withDeadline(5) { try await task.value }
+                throw TestFailure(message: "A pre-cancelled download completed")
+            } catch is CancellationError {}
+        }
+        try expect(!FileManager.default.fileExists(atPath: destination.path))
     }
 
     private static func setUp(payload: Data, chunkDelay: TimeInterval = 0) throws -> (URL, URLSessionConfiguration) {
-        StubModelProtocol.payload = payload
-        StubModelProtocol.chunkDelay = chunkDelay
-        StubModelProtocol.status = 200
-        StubModelProtocol.lastRange = nil
-        StubModelProtocol.servedBytes = 0
+        StubModelProtocol.state.reset(payload: payload, chunkDelay: chunkDelay)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cloudglide-model-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let configuration = URLSessionConfiguration.ephemeral
@@ -132,6 +212,18 @@ enum VoiceModelDownloadTests {
             downloadURL: URL(string: "https://models.invalid/stub.gguf")!, expectedBytes: Int64(data.count), sizeLabel: "",
             expectedSHA256: sha256 ?? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
             isDefault: false, supportedLanguages: ["en"])
+    }
+
+    private static func withDeadline<T: Sendable>(_ seconds: Double, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+                throw TestFailure(message: "Download did not finish within \(seconds) s")
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
     }
 }
 
@@ -156,12 +248,52 @@ private final class ProgressLog: @unchecked Sendable {
     var sawMainThread: Bool { lock.withLock { mainThread } }
 }
 
+private final class StubServerState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _payload = Data()
+    private var _chunkDelay: TimeInterval = 0
+    private var _status = 200
+    private var _rangeSkew = 0
+    private var _ranges: [String?] = []
+    private var _served = 0
+
+    func reset(payload: Data, chunkDelay: TimeInterval) {
+        lock.withLock {
+            _payload = payload
+            _chunkDelay = chunkDelay
+            _status = 200
+            _rangeSkew = 0
+            _ranges = []
+            _served = 0
+        }
+    }
+
+    var payload: Data { lock.withLock { _payload } }
+    var chunkDelay: TimeInterval {
+        get { lock.withLock { _chunkDelay } }
+        set { lock.withLock { _chunkDelay = newValue } }
+    }
+    var status: Int {
+        get { lock.withLock { _status } }
+        set { lock.withLock { _status = newValue } }
+    }
+    var rangeSkew: Int {
+        get { lock.withLock { _rangeSkew } }
+        set { lock.withLock { _rangeSkew = newValue } }
+    }
+    var ranges: [String?] {
+        get { lock.withLock { _ranges } }
+        set { lock.withLock { _ranges = newValue } }
+    }
+    var requests: Int { ranges.count }
+    var served: Int { lock.withLock { _served } }
+
+    func record(range: String?) { lock.withLock { _ranges.append(range) } }
+    func serve(_ count: Int) { lock.withLock { _served += count } }
+}
+
 private final class StubModelProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var payload = Data()
-    nonisolated(unsafe) static var chunkDelay: TimeInterval = 0
-    nonisolated(unsafe) static var status = 200
-    nonisolated(unsafe) static var lastRange: String?
-    nonisolated(unsafe) static var servedBytes = 0
+    static let state = StubServerState()
 
     private let stopped = NSLock()
     private var isStopped = false
@@ -170,15 +302,20 @@ private final class StubModelProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        let state = Self.state
         let range = request.value(forHTTPHeaderField: "Range")
-        Self.lastRange = range
+        state.record(range: range)
+        let payload = state.payload
         var start = 0
         if let range, range.hasPrefix("bytes="), let value = Int(range.dropFirst(6).dropLast()) { start = value }
-        let body = Self.payload.suffix(from: start)
-        let status = Self.status == 200 && start > 0 ? 206 : Self.status
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Length": "\(body.count)"])!
-        let delay = Self.chunkDelay
+        let status = state.status == 200 && start > 0 ? 206 : state.status
+        let body = status == 206 ? payload.suffix(from: start + state.rangeSkew) : payload
+        var headers = ["Content-Length": "\(body.count)"]
+        if status == 206 {
+            headers["Content-Range"] = "bytes \(start + state.rangeSkew)-\(payload.count - 1)/\(payload.count)"
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        let delay = state.chunkDelay
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             guard (200..<300).contains(status) else {
@@ -189,8 +326,8 @@ private final class StubModelProtocol: URLProtocol, @unchecked Sendable {
             while index < body.endIndex {
                 if stopped.withLock({ isStopped }) { return }
                 let end = min(index + 128 << 10, body.endIndex)
+                state.serve(end - index)
                 client?.urlProtocol(self, didLoad: body[index..<end])
-                Self.servedBytes += end - index
                 index = end
                 if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             }

@@ -152,6 +152,8 @@ public final class CloudglideViewModel: ObservableObject {
     @Published public var modelDownloadProgress: Double? = nil
     @Published public var modelDownloadError: String? = nil
     private var modelDownloadTask: Task<Void, Never>?
+    private var modelDownloadAttempt: UUID?
+    private var retiringModelDownloadTask: Task<Void, Never>?
 
     // Memory
     @Published public var preferenceNotes: [MemoryRecord] = []
@@ -565,9 +567,8 @@ public final class CloudglideViewModel: ObservableObject {
 
     public func cancelVoiceModelDownload() {
         modelDownloadTask?.cancel()
-        modelDownloadTask = nil
-        downloadingVoiceModelID = nil
-        modelDownloadProgress = nil
+        if let modelDownloadTask { retiringModelDownloadTask = modelDownloadTask }
+        endModelDownload()
     }
 
     public func downloadVoiceModel() {
@@ -582,35 +583,43 @@ public final class CloudglideViewModel: ObservableObject {
         modelDownloadError = nil
         modelDownloadProgress = 0.0
 
+        let attempt = UUID()
+        modelDownloadAttempt = attempt
+        let previous = retiringModelDownloadTask
+        retiringModelDownloadTask = nil
+
         modelDownloadTask = Task { [weak self, sttProvider] in
-            defer {
-                Task { @MainActor [weak self] in
-                    self?.modelDownloadTask = nil
-                    self?.downloadingVoiceModelID = nil
-                }
-            }
+            await previous?.value
             do {
                 try await VoiceModelDownloader.download(model) { [weak self] fraction in
                     Task { @MainActor [weak self] in
-                        guard let self, self.modelDownloadProgress != nil else { return }
+                        guard let self, self.modelDownloadAttempt == attempt else { return }
                         self.modelDownloadProgress = fraction
                     }
                 }
+                try Task.checkCancellation()
                 await sttProvider.setModel(model)
                 _ = try? await sttProvider.prepare()
                 let available = await sttProvider.isAvailable()
-                guard let self else { return }
+                guard let self, self.modelDownloadAttempt == attempt else { return }
                 self.refreshVoiceModels()
                 self.sttAvailable = available
-                self.modelDownloadProgress = nil
-                self.modelDownloadError = nil
+                self.endModelDownload()
             } catch is CancellationError {
-                self?.modelDownloadProgress = nil
+                if self?.modelDownloadAttempt == attempt { self?.endModelDownload() }
             } catch {
-                self?.modelDownloadProgress = nil
-                self?.modelDownloadError = error.localizedDescription
+                guard let self, self.modelDownloadAttempt == attempt else { return }
+                self.endModelDownload(error: error.localizedDescription)
             }
         }
+    }
+
+    private func endModelDownload(error: String? = nil) {
+        modelDownloadAttempt = nil
+        modelDownloadTask = nil
+        downloadingVoiceModelID = nil
+        modelDownloadProgress = nil
+        modelDownloadError = error
     }
 
     public func setIslandPosition(_ preset: IslandPositionPreset) {
