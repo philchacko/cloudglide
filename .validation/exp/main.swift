@@ -1,5 +1,6 @@
-// Cadence experiment: which way of posting mouseMoved samples does WindowServer apply promptly?
+// Cadence experiment: which off-main pacing source delivers mouseMoved samples on time?
 import AppKit
+import CoreVideo
 import CloudglideCore
 
 func up() -> Double { ProcessInfo.processInfo.systemUptime }
@@ -7,77 +8,110 @@ final class Log: @unchecked Sendable { let l = NSLock(); var s: [(Double, Double
   func add(_ x: (Double, Double, Double)) { l.lock(); s.append(x); l.unlock() } }
 let samples = Log()
 let src = CGEventSource(stateID: .privateState)
-func post(_ p: Point2D) -> Double {
-    let t = up()
-    let e = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: p.x, y: p.y), mouseButton: .left)
-    e?.post(tap: .cghidEventTap)
-    return up() - t
+func post(_ p: Point2D) {
+    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: p.x, y: p.y), mouseButton: .left)?.post(tap: .cghidEventTap)
 }
-func glide(_ i: Int) -> PointerGlide {
+var glideIndex = 0
+func glide() -> PointerGlide {
+    let i = glideIndex; glideIndex += 1
     let cur = CGEvent(source: nil)!.location
     let tgt = Point2D(x: i % 2 == 0 ? 850 : 150, y: Double(150 + (i * 97) % 450))
     return PointerGlide(start: Point2D(x: cur.x, y: cur.y), target: tgt, displays: [Rect2D(x: 0, y: 0, width: 1024, height: 768)], reduceMotion: false)
 }
-func summarize(_ name: String, _ windows: [(Double, Double)], _ postTimes: [Double], _ sleeps: [Double]) {
-    let all = samples.l.withLock { samples.s }
-    var distinct: [Int] = []
-    for (a, b) in windows {
-        var last: (Double, Double)? = nil; var n = 0
-        for s in all where s.0 >= a && s.0 <= b { if last == nil || last! != (s.1, s.2) { n += 1; last = (s.1, s.2) } }
-        distinct.append(n)
+
+/// Runs 20 glides; `tick` is invoked by the pacing source and returns false once all are done.
+final class Runner {
+    let name: String; var g: PointerGlide?; var began = 0.0; var count = 0; var last = 0.0
+    var windows: [(Double, Double)] = []; var steps: [Double] = []; var restUntil = 0.0
+    init(_ name: String) { self.name = name }
+    func tick() -> Bool {
+        let now = up()
+        if g == nil {
+            if now < restUntil { return true }
+            if count == 20 { report(); return false }
+            g = glide(); began = now; last = now; count += 1
+        }
+        steps.append(now - last); last = now
+        let el = now - began
+        post(g!.position(at: el))
+        if g!.isFinished(at: el) { windows.append((began, up())); g = nil; restUntil = up() + 0.15 }
+        return true
     }
-    let ps = postTimes.sorted(), ss = sleeps.sorted()
-    func pct(_ a: [Double], _ q: Double) -> String { a.isEmpty ? "-" : String(format: "%.1f", a[min(a.count - 1, Int(Double(a.count) * q))] * 1000) }
-    print("\(name): distinct cursor positions per glide median=\(distinct.sorted()[distinct.count / 2]) min=\(distinct.min()!) | post ms p50=\(pct(ps, 0.5)) p99=\(pct(ps, 0.99)) max=\(pct(ps, 1)) | step ms p50=\(pct(ss, 0.5)) p95=\(pct(ss, 0.95)) max=\(pct(ss, 1))")
+    func report() {
+        let all = samples.l.withLock { samples.s }
+        var distinct: [Int] = []
+        for (a, b) in windows {
+            var lastP: (Double, Double)? = nil; var n = 0
+            for s in all where s.0 >= a && s.0 <= b + 0.003 { if lastP == nil || lastP! != (s.1, s.2) { n += 1; lastP = (s.1, s.2) } }
+            distinct.append(n)
+        }
+        let ss = steps.filter { $0 > 0 }.sorted()
+        func pct(_ q: Double) -> String { String(format: "%.1f", ss[min(ss.count - 1, Int(Double(ss.count) * q))] * 1000) }
+        print("\(name): distinct positions per glide median=\(distinct.sorted()[distinct.count / 2]) min=\(distinct.min()!) | step ms p50=\(pct(0.5)) p95=\(pct(0.95)) max=\(pct(1.0))")
+    }
 }
 
-func threadRun(frameNs: UInt64, qos: QualityOfService, name: String, done: @escaping @Sendable () -> Void) {
+func threadSleep(_ name: String, realtime: Bool, done: @escaping () -> Void) {
     let t = Thread {
-        var windows: [(Double, Double)] = [], posts: [Double] = [], steps: [Double] = []
-        for i in 0..<20 {
-            let g = glide(i); let began = DispatchTime.now().uptimeNanoseconds; let w0 = up(); var frame: UInt64 = 0; var lastWake = up()
-            while true {
-                let now = DispatchTime.now().uptimeNanoseconds; let el = Double(now - began) / 1e9
-                posts.append(post(g.position(at: el)))
-                if g.isFinished(at: el) { break }
-                frame = max(frame + 1, (now - began) / frameNs + 1)
-                let next = began + frame * frameNs; let cur = DispatchTime.now().uptimeNanoseconds
-                if next > cur { Thread.sleep(forTimeInterval: Double(next - cur) / 1e9) }
-                let w = up(); steps.append(w - lastWake); lastWake = w
-            }
-            windows.append((w0, up())); Thread.sleep(forTimeInterval: 0.15)
+        if realtime {
+            var info = mach_timebase_info_data_t(); mach_timebase_info(&info)
+            let toAbs = { (ns: Double) in UInt32(ns * Double(info.denom) / Double(info.numer)) }
+            var policy = thread_time_constraint_policy_data_t(period: toAbs(8_333_333), computation: toAbs(1_000_000), constraint: toAbs(2_000_000), preemptible: 1)
+            let r = withUnsafeMutablePointer(to: &policy) { p in p.withMemoryRebound(to: integer_t.self, capacity: Int(THREAD_TIME_CONSTRAINT_POLICY_COUNT)) {
+                thread_policy_set(pthread_mach_thread_np(pthread_self()), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0, mach_msg_type_number_t(THREAD_TIME_CONSTRAINT_POLICY_COUNT)) } }
+            print("time constraint policy result=\(r)")
         }
-        summarize(name, windows, posts, steps); done()
+        let r = Runner(name)
+        while r.tick() { Thread.sleep(forTimeInterval: 1.0 / 120.0) }
+        DispatchQueue.main.async(execute: done)
     }
-    t.qualityOfService = qos; t.start()
+    t.qualityOfService = .userInteractive; t.start()
 }
+
+final class CVBox { var runner: Runner; var link: CVDisplayLink?; var done: () -> Void
+    init(_ r: Runner, _ d: @escaping () -> Void) { runner = r; done = d } }
+func cvDisplayLink(done: @escaping () -> Void) {
+    let box = CVBox(Runner("CVDisplayLink thread"), done)
+    var link: CVDisplayLink?
+    CVDisplayLinkCreateWithActiveCGDisplays(&link)
+    box.link = link
+    CVDisplayLinkSetOutputHandler(link!) { _, _, _, _, _ in
+        if !box.runner.tick() { CVDisplayLinkStop(box.link!); DispatchQueue.main.async(execute: box.done) }
+        return kCVReturnSuccess
+    }
+    CVDisplayLinkStart(link!)
+}
+
+final class BGLink: NSObject { let runner = Runner("CADisplayLink on background run loop"); var done: (() -> Void)?; var link: CADisplayLink?
+    @objc func tick(_ l: CADisplayLink) { if !runner.tick() { l.invalidate(); DispatchQueue.main.async { self.done?() } } } }
+@MainActor func backgroundCADisplayLink(done: @escaping () -> Void) {
+    let target = BGLink(); target.done = done
+    let link = NSScreen.main!.displayLink(target: target, selector: #selector(BGLink.tick(_:)))
+    target.link = link
+    let t = Thread { link.add(to: .current, forMode: .common); while target.link != nil && !(target.link!.isPaused) { RunLoop.current.run(until: Date().addingTimeInterval(0.5)); if target.runner.count == 20 && target.runner.g == nil { break } } }
+    t.qualityOfService = .userInteractive; t.start()
+    objc_setAssociatedObject(NSApp!, "bg", target, .OBJC_ASSOCIATION_RETAIN)
+}
+
+final class MainLink: NSObject { let runner = Runner("main CADisplayLink (old overlay)"); var done: (() -> Void)?
+    @objc func tick(_ l: CADisplayLink) { if !runner.tick() { l.invalidate(); done?() } } }
 
 @MainActor func run() {
     let app = NSApplication.shared; app.setActivationPolicy(.regular)
     let w = NSWindow(contentRect: NSScreen.main!.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     w.level = .screenSaver; w.contentView = NSView(); w.makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
     Thread.detachNewThread { while true { let l = CGEvent(source: nil)!.location; samples.add((up(), l.x, l.y)); usleep(1000) } }
-    let configs: [(UInt64, QualityOfService, String)] = [
-        (8_333_333, .userInteractive, "thread 120Hz userInteractive"),
-        (16_666_667, .userInteractive, "thread 60Hz userInteractive"),
-        (8_333_333, .default, "thread 120Hz default"),
+    let steps: [(@escaping () -> Void) -> Void] = [
+        { threadSleep("thread sleep 120Hz", realtime: false, done: $0) },
+        { threadSleep("realtime thread 120Hz", realtime: true, done: $0) },
+        { cvDisplayLink(done: $0) },
+        { d in MainActor.assumeIsolated { backgroundCADisplayLink(done: d) } },
+        { d in MainActor.assumeIsolated {
+            let m = MainLink(); m.done = d
+            w.contentView!.displayLink(target: m, selector: #selector(MainLink.tick(_:))).add(to: .main, forMode: .common)
+            objc_setAssociatedObject(w, "m", m, .OBJC_ASSOCIATION_RETAIN) } },
     ]
-    func next(_ k: Int) {
-        if k == configs.count {
-            // Main-thread display link at 60 Hz, like the old overlay.
-            final class DL: NSObject { var g: PointerGlide?; var began = 0.0; var i = 0; var windows: [(Double, Double)] = []; var posts: [Double] = []; var steps: [Double] = []; var last = 0.0
-                @MainActor @objc func tick() {
-                    if g == nil { if i >= 20 { summarize("main displayLink 60Hz", windows, posts, steps); exit(0) }; g = glide(i); began = up(); last = began; i += 1; return }
-                    let el = up() - began; posts.append(post(g!.position(at: el))); steps.append(up() - last); last = up()
-                    if g!.isFinished(at: el) { windows.append((began, up())); g = nil }
-                } }
-            let dl = DL(); let link = w.contentView!.displayLink(target: dl, selector: #selector(DL.tick)); link.add(to: .main, forMode: .common)
-            objc_setAssociatedObject(w, "dl", dl, .OBJC_ASSOCIATION_RETAIN)
-            return
-        }
-        let c = configs[k]
-        threadRun(frameNs: c.0, qos: c.1, name: c.2) { DispatchQueue.main.async { next(k + 1) } }
-    }
+    func next(_ k: Int) { if k == steps.count { exit(0) }; steps[k] { next(k + 1) } }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { next(0) }
     app.run()
 }
