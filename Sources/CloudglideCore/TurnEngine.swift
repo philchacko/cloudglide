@@ -1141,8 +1141,15 @@ public actor TurnEngine {
                         preparationFailure = error
                     }
                 }
-                if preparationCancelled || isCancelled(epoch: epoch) {
+                if isCancelled(epoch: epoch) {
+                    cancelledTurns += 1
+                    return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+                }
+                if preparationCancelled {
+                    // Cancelled by the executor while this turn is still current: clean up here,
+                    // since no interruption will. A superseded turn leaves cleanup to `interrupt`.
                     await desktop.releaseAllHeldInputs()
+                    await setState(.idle)
                     cancelledTurns += 1
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }

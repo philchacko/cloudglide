@@ -514,10 +514,12 @@ struct CloudglideTestRunner {
 
     static func testStreamedGlideStopsOnInterrupt() async throws {
         let desktop = GlidingDesktopExecutor(glideNs: 2_000_000_000)
-        let engine = TurnEngine(provider: FireAndForgetClickProvider(holdDecisionMs: 5), screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+        let engine = TurnEngine(provider: FireAndForgetClickProvider(holdDecisionMs: 50), screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
                                 desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"), config: TurnEngineConfig(verificationSettleMs: 0))
         let turn = Task { await engine.submitInstruction("Click once") }
         try await waitUntil { await desktop.glideStarted }
+        // Let the decision return so the loop is waiting on the streamed execution, not the provider.
+        try await Task.sleep(for: .milliseconds(150))
         _ = await engine.interrupt(reason: "Stop")
         try await waitUntil { await desktop.log.contains("glide-cancelled") }
         try expect(await turn.value.cancelled)
