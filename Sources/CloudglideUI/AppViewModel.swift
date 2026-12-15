@@ -1,7 +1,6 @@
 import Foundation
 import AppKit
 import SwiftUI
-import CryptoKit
 import CloudglideCore
 import CloudglideProviders
 import CloudglideMacOS
@@ -583,101 +582,33 @@ public final class CloudglideViewModel: ObservableObject {
         modelDownloadError = nil
         modelDownloadProgress = 0.0
 
-        let downloadURL = model.downloadURL
-        let expectedSHA256 = model.expectedSHA256
-        let expectedBytes = model.expectedBytes
-        let destination = model.localURL()
-
-        modelDownloadTask = Task { [weak self] in
+        modelDownloadTask = Task { [weak self, sttProvider] in
             defer {
                 Task { @MainActor [weak self] in
                     self?.modelDownloadTask = nil
                     self?.downloadingVoiceModelID = nil
                 }
             }
-            let tempURL = destination.appendingPathExtension("part")
             do {
-                let dir = destination.deletingLastPathComponent()
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                try? FileManager.default.removeItem(at: tempURL)
-
-                let (bytes, response) = try await URLSession.shared.bytes(from: downloadURL)
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    throw NSError(domain: "CloudglideDownload", code: 1, userInfo: [NSLocalizedDescriptionKey: "Download failed. Try again."])
-                }
-                let total = http.expectedContentLength > 0 ? http.expectedContentLength : expectedBytes
-
-                FileManager.default.createFile(atPath: tempURL.path, contents: nil)
-                let handle = try FileHandle(forWritingTo: tempURL)
-                defer { try? handle.close() }
-
-                var hasher = SHA256()
-                var received: Int64 = 0
-                var buffer = Data()
-                buffer.reserveCapacity(131_072)
-                var lastReportedPercent = -1
-
-                for try await byte in bytes {
-                    try Task.checkCancellation()
-                    buffer.append(byte)
-                    if buffer.count >= 65_536 {
-                        try handle.write(contentsOf: buffer)
-                        hasher.update(data: buffer)
-                        received += Int64(buffer.count)
-                        buffer.removeAll(keepingCapacity: true)
-                        let frac = min(0.99, Double(received) / Double(max(1, total)))
-                        let pct = Int((frac * 100).rounded(.down))
-                        if pct > lastReportedPercent {
-                            lastReportedPercent = pct
-                            await MainActor.run { [weak self] in
-                                self?.modelDownloadProgress = frac
-                            }
-                        }
+                try await VoiceModelDownloader.download(model) { fraction in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.modelDownloadProgress != nil else { return }
+                        self.modelDownloadProgress = fraction
                     }
                 }
-                if !buffer.isEmpty {
-                    try handle.write(contentsOf: buffer)
-                    hasher.update(data: buffer)
-                    received += Int64(buffer.count)
-                }
-                try handle.synchronize()
-                try handle.close()
-
-                let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                guard digest == expectedSHA256 else {
-                    try? FileManager.default.removeItem(at: tempURL)
-                    throw NSError(domain: "CloudglideDownload", code: 2, userInfo: [NSLocalizedDescriptionKey: "Model checksum mismatch. Please retry."])
-                }
-
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    try FileManager.default.removeItem(at: destination)
-                }
-                try FileManager.default.moveItem(at: tempURL, to: destination)
-
-                if let stt = self?.sttProvider {
-                    await stt.setModel(model)
-                    _ = try? await stt.prepare()
-                }
-                let available = await self?.sttProvider.isAvailable() ?? false
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.refreshVoiceModels()
-                    self.sttAvailable = available
-                    self.modelDownloadProgress = nil
-                    self.modelDownloadError = nil
-                }
+                await sttProvider.setModel(model)
+                _ = try? await sttProvider.prepare()
+                let available = await sttProvider.isAvailable()
+                guard let self else { return }
+                self.refreshVoiceModels()
+                self.sttAvailable = available
+                self.modelDownloadProgress = nil
+                self.modelDownloadError = nil
             } catch is CancellationError {
-                try? FileManager.default.removeItem(at: tempURL)
-                await MainActor.run { [weak self] in
-                    self?.modelDownloadProgress = nil
-                }
+                self?.modelDownloadProgress = nil
             } catch {
-                try? FileManager.default.removeItem(at: tempURL)
-                let msg = error.localizedDescription
-                await MainActor.run { [weak self] in
-                    self?.modelDownloadProgress = nil
-                    self?.modelDownloadError = msg
-                }
+                self?.modelDownloadProgress = nil
+                self?.modelDownloadError = error.localizedDescription
             }
         }
     }
