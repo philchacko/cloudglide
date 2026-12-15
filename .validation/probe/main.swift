@@ -75,6 +75,7 @@ final class Fixture: NSView {
     func pulse() { flight = nil }
 }
 
+#if NEW_PIPELINE
 // The fixed overlay only draws; it never posts events. The sprite mirrors the real cursor.
 @MainActor final class NewOverlay: NSObject {
     var destination: Point2D?
@@ -92,6 +93,7 @@ final class Fixture: NSView {
         if PointerGlide.hasArrived(Point2D(x: loc.x, y: loc.y), at: destination) { self.destination = nil }
     }
 }
+#endif
 
 // Pre-fix AccessibleDesktop arrival planner (AccessibleDesktop.swift:1026-1189 at the base commit).
 @MainActor func oldAccessibleArrivalWait(target: Point2D, displays: [Rect2D], start: Point2D) async throws {
@@ -154,7 +156,9 @@ func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
     let frame = ScreenFrame(sequence: 1, monotonicMs: MonotonicClock.nowMs(), display: display, imageWidth: Int(b.width), imageHeight: Int(b.height), jpegData: Data(), perceptualHash: 0, frontmostApp: "Probe")
     let input = MacOSInputController()
     let oldOverlay = OldOverlay(view: fixture)
+    #if NEW_PIPELINE
     let newOverlay = NewOverlay(view: fixture)
+    #endif
 
     Task { @MainActor in
         try? await Task.sleep(for: .seconds(1.5))
@@ -201,7 +205,6 @@ func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
                     #endif
                 }
             } catch let e { error = "\(e)" }
-            _ = newOverlay
             let t1 = uptime()
             results.append(["i": i, "t0": t0, "dispatch": dispatchT, "t1": t1, "sx": start.x, "sy": start.y, "tx": target.x, "ty": target.y,
                             "spriteX": spriteAtPress.0, "spriteY": spriteAtPress.1, "error": error])
