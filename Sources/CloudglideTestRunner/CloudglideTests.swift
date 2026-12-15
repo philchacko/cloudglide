@@ -95,7 +95,11 @@ actor GlidingDesktopExecutor: DesktopToolExecutor {
     }
 
     func preparePointer(for action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> Bool {
-        log.append("glide:\(action.kind.rawValue)")
+        log.append("prepare:\(action.kind.rawValue)")
+        guard MacOSInputController.leadsWithPointerMove(action) else {
+            glideFinishedAtMs.append(MonotonicClock.nowMs())
+            return false
+        }
         try await Task.sleep(nanoseconds: glideNs)
         glideFinishedAtMs.append(MonotonicClock.nowMs())
         return true
@@ -418,23 +422,24 @@ struct CloudglideTestRunner {
     }
 
     static func testInputWaitsForPointerGlide() async throws {
-        let desktop = GlidingDesktopExecutor(glideNs: 160_000_000)
-        let actions = [
-            DesktopAction(kind: .click, x: 120, y: 200),
-            DesktopAction(kind: .doubleClick, x: 400, y: 300),
-            DesktopAction(kind: .typeText, text: "hola")
-        ]
-        let provider = ScriptedModelProvider(decisions: [ModelDecision(spokenReply: "", actions: actions, done: true)])
-        let engine = TurnEngine(provider: provider, screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]), desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"))
-        let result = await engine.submitInstruction("Click twice and type")
-        try expect(!result.cancelled)
-        let log = await desktop.log
-        try expectEqual(log, ["glide:click", "execute:click", "glide:doubleClick", "execute:doubleClick", "execute:typeText"])
-        let glides = await desktop.glideFinishedAtMs
-        let executions = await desktop.executedAtMs
-        for (index, glideEnd) in glides.enumerated() {
-            try expect(executions[index] >= glideEnd, "Input must follow the completed glide")
-            try expect(executions[index] - glideEnd < 150, "A completed glide must not add the fixed fallback dwell")
+        for (kind, glides) in [(DesktopActionKind.click, true), (.doubleClick, true), (.rightClick, true), (.move, true), (.scroll, false)] {
+            let desktop = GlidingDesktopExecutor(glideNs: 160_000_000)
+            let action = DesktopAction(kind: kind, x: 120, y: 200)
+            let provider = ScriptedModelProvider(decisions: [ModelDecision(spokenReply: "", actions: [action], done: true)])
+            let engine = TurnEngine(provider: provider, screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]), desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"))
+            let result = await engine.submitInstruction("Act once")
+            try expect(!result.cancelled)
+            let log = await desktop.log
+            try expectEqual(Array(log.prefix(2)), ["prepare:\(kind.rawValue)", "execute:\(kind.rawValue)"])
+            guard let prepared = await desktop.glideFinishedAtMs.first, let executed = await desktop.executedAtMs.first else {
+                throw TestFailure(message: "Missing timing for \(kind.rawValue)")
+            }
+            try expect(executed >= prepared, "Input must follow the completed glide")
+            if glides {
+                try expect(executed - prepared < 150, "A completed glide must not add the fixed dwell (\(kind.rawValue))")
+            } else {
+                try expect(executed - prepared >= 200, "Actions without a glide keep the fixed dwell (\(kind.rawValue))")
+            }
         }
     }
 
@@ -446,7 +451,7 @@ struct CloudglideTestRunner {
         try await Task.sleep(for: .milliseconds(90))
         await engine.notifyPhysicalUserInput()
         try expect(await turn.value.cancelled)
-        try expectEqual(await desktop.log, ["glide:click"])
+        try expectEqual(await desktop.log, ["prepare:click"])
     }
 
     static func testMultiDisplayCoordinateMapping() async throws {
