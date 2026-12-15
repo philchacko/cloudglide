@@ -60,6 +60,7 @@ public enum VoiceModelDownloader {
             try? fileManager.removeItem(at: partial)
             throw VoiceModelDownloadError.checksumMismatch
         }
+        try Task.checkCancellation()
         return try promote(partial, to: destination)
     }
 
@@ -154,24 +155,30 @@ public enum VoiceModelDownloader {
                     if status == 416 { try? FileManager.default.removeItem(at: file) }
                     throw VoiceModelDownloadError.httpStatus(status)
                 }
+                let handle: FileHandle
                 if status == 206 {
                     let contentRange = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range")
-                    guard offset > 0, Self.rangeStart(contentRange) == offset else {
+                    guard offset > 0, let range = Self.parseContentRange(contentRange),
+                          range == (offset, expectedBytes - 1, expectedBytes),
+                          response.expectedContentLength < 0 || response.expectedContentLength == expectedBytes - offset,
+                          let existing = try? FileHandle(forWritingTo: file) else {
                         try? FileManager.default.removeItem(at: file)
                         throw VoiceModelDownloadError.invalidRange
                     }
+                    guard (try? existing.seekToEnd()) == UInt64(offset) else {
+                        try? existing.close()
+                        try? FileManager.default.removeItem(at: file)
+                        throw VoiceModelDownloadError.invalidRange
+                    }
+                    handle = existing
                 } else {
                     offset = 0
                     hasher = SHA256()
-                }
-                if !FileManager.default.fileExists(atPath: file.path) {
                     FileManager.default.createFile(atPath: file.path, contents: nil)
+                    handle = try FileHandle(forWritingTo: file)
                 }
-                let handle = try FileHandle(forWritingTo: file)
-                try handle.truncate(atOffset: UInt64(offset))
-                try handle.seekToEnd()
                 self.handle = handle
-                total = response.expectedContentLength > 0 ? offset + response.expectedContentLength : expectedBytes
+                total = expectedBytes
                 report()
                 completionHandler(.allow)
             } catch {
@@ -216,10 +223,17 @@ public enum VoiceModelDownloader {
             }
         }
 
-        static func rangeStart(_ header: String?) -> Int64? {
-            guard let header, header.hasPrefix("bytes "),
-                  let dash = header.firstIndex(of: "-") else { return nil }
-            return Int64(header[header.index(header.startIndex, offsetBy: 6)..<dash])
+        /// Parses a single-range `Content-Range: bytes <first>-<last>/<length>` header.
+        static func parseContentRange(_ header: String?) -> (Int64, Int64, Int64)? {
+            guard let header else { return nil }
+            let parts = header.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
+            guard parts.count == 2, parts[0].lowercased() == "bytes" else { return nil }
+            let rangeAndLength = parts[1].split(separator: "/")
+            guard rangeAndLength.count == 2 else { return nil }
+            let bounds = rangeAndLength[0].split(separator: "-")
+            guard bounds.count == 2, let first = Int64(bounds[0]), let last = Int64(bounds[1]),
+                  let length = Int64(rangeAndLength[1]), first <= last, last < length else { return nil }
+            return (first, last, length)
         }
 
         private func report() {

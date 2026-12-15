@@ -597,14 +597,14 @@ public final class CloudglideViewModel: ObservableObject {
                         self.modelDownloadProgress = fraction
                     }
                 }
-                try Task.checkCancellation()
-                await sttProvider.setModel(model)
-                _ = try? await sttProvider.prepare()
-                let available = await sttProvider.isAvailable()
-                guard let self, self.modelDownloadAttempt == attempt else { return }
+                guard let self else { return }
+                if self.selectedVoiceModelID == model.id {
+                    await sttProvider.setModel(model)
+                    _ = try? await sttProvider.prepare()
+                }
+                guard self.modelDownloadAttempt == attempt || self.modelDownloadAttempt == nil else { return }
                 self.refreshVoiceModels()
-                self.sttAvailable = available
-                self.endModelDownload()
+                if self.modelDownloadAttempt == attempt { self.endModelDownload() }
             } catch is CancellationError {
                 if self?.modelDownloadAttempt == attempt { self?.endModelDownload() }
             } catch {

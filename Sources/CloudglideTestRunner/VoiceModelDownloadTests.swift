@@ -8,6 +8,7 @@ enum VoiceModelDownloadTests {
         try await downloadsOffTheMainThread()
         try await resumesPartialDownload()
         try await reusesCompletePartialFile()
+        try await validatesResumedRanges()
         try await rejectsBadResponses()
         try await cancellationKeepsPartialFile()
         try await cancelledBeforeStartFinishes()
@@ -34,10 +35,8 @@ enum VoiceModelDownloadTests {
             }
         }
         defer { heartbeat.cancel() }
-        let url = try await withDeadline(30) {
-            try await VoiceModelDownloader.download(model, to: directory.appendingPathComponent(model.fileName),
-                                                    configuration: configuration) { progress.record($0) }
-        }
+        let url = try await VoiceModelDownloader.download(model, to: directory.appendingPathComponent(model.fileName),
+                                                          configuration: configuration) { progress.record($0) }
         longestStall = max(longestStall, MonotonicTime.now() - last)
 
         try expectEqual(try Data(contentsOf: url), data)
@@ -87,6 +86,57 @@ enum VoiceModelDownloadTests {
         }
         try expectEqual(try Data(contentsOf: destination), data)
         try expectEqual(StubModelProtocol.state.ranges, [nil], "A corrupt complete partial file must be downloaded from scratch")
+    }
+
+    private static func validatesResumedRanges() async throws {
+        let data = payload(1 << 20)
+        let (directory, configuration) = try setUp(payload: data)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = option(data)
+        let destination = directory.appendingPathComponent(model.fileName)
+        let partial = destination.appendingPathExtension("part")
+        func download() async throws {
+            try await withDeadline(30) {
+                try await VoiceModelDownloader.download(model, to: destination, configuration: configuration) { _ in }
+            }
+        }
+
+        for header in ["bytes 1000-5/\(data.count)", "bytes 1000-\(data.count - 1)/\(data.count + 1)",
+                       "bytes 1000-garbage/\(data.count)", "items 1000-\(data.count - 1)/\(data.count)"] {
+            try data.prefix(1000).write(to: partial)
+            StubModelProtocol.state.contentRange = header
+            do {
+                try await download()
+                throw TestFailure(message: "Content-Range '\(header)' was accepted")
+            } catch VoiceModelDownloadError.invalidRange {}
+            try expect(!FileManager.default.fileExists(atPath: partial.path), "Invalid range '\(header)' must discard the prefix")
+            try expect(!FileManager.default.fileExists(atPath: destination.path))
+        }
+
+        try data.prefix(1000).write(to: partial)
+        StubModelProtocol.state.contentRange = "Bytes 1000-\(data.count - 1)/\(data.count)"
+        try await download()
+        try expectEqual(try Data(contentsOf: destination), data)
+
+        try FileManager.default.removeItem(at: destination)
+        try data.prefix(1000).write(to: partial)
+        StubModelProtocol.state.contentRange = nil
+        StubModelProtocol.state.ignoresRange = true
+        try await download()
+        try expectEqual(try Data(contentsOf: destination), data, "A 200 reply to a range request must restart from zero")
+
+        try FileManager.default.removeItem(at: destination)
+        try data.prefix(1000).write(to: partial)
+        StubModelProtocol.state.ignoresRange = false
+        StubModelProtocol.state.beforeResponse = {
+            try? Data(data.prefix(500)).write(to: partial)
+        }
+        do {
+            try await download()
+            throw TestFailure(message: "A prefix that changed after hashing was resumed")
+        } catch VoiceModelDownloadError.invalidRange {}
+        try expect(!FileManager.default.fileExists(atPath: partial.path))
+        try expect(!FileManager.default.fileExists(atPath: destination.path))
     }
 
     private static func rejectsBadResponses() async throws {
@@ -215,17 +265,40 @@ enum VoiceModelDownloadTests {
             isDefault: false, supportedLanguages: ["en"])
     }
 
+    /// Unlike a task group, this returns at the deadline even if the operation never finishes.
     @discardableResult
     private static func withDeadline<T: Sendable>(_ seconds: Double, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
-                throw TestFailure(message: "Download did not finish within \(seconds) s")
+        let work = Task { try await operation() }
+        let outcome = OneShot<T>()
+        return try await withCheckedThrowingContinuation { continuation in
+            outcome.continuation = continuation
+            Task {
+                do { outcome.finish(.success(try await work.value)) } catch { outcome.finish(.failure(error)) }
             }
-            defer { group.cancelAll() }
-            return try await group.next()!
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+                work.cancel()
+                outcome.finish(.failure(TestFailure(message: "Download did not finish within \(seconds) s")))
+            }
         }
+    }
+}
+
+private final class OneShot<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<T, Error>?
+
+    var continuation: CheckedContinuation<T, Error>? {
+        get { lock.withLock { waiting } }
+        set { lock.withLock { waiting = newValue } }
+    }
+
+    func finish(_ result: Result<T, Error>) {
+        let resumed: CheckedContinuation<T, Error>? = lock.withLock {
+            defer { waiting = nil }
+            return waiting
+        }
+        resumed?.resume(with: result)
     }
 }
 
@@ -256,6 +329,9 @@ private final class StubServerState: @unchecked Sendable {
     private var _chunkDelay: TimeInterval = 0
     private var _status = 200
     private var _rangeSkew = 0
+    private var _contentRange: String?
+    private var _ignoresRange = false
+    private var _beforeResponse: (@Sendable () -> Void)?
     private var _ranges: [String?] = []
     private var _served = 0
 
@@ -265,6 +341,9 @@ private final class StubServerState: @unchecked Sendable {
             _chunkDelay = chunkDelay
             _status = 200
             _rangeSkew = 0
+            _contentRange = nil
+            _ignoresRange = false
+            _beforeResponse = nil
             _ranges = []
             _served = 0
         }
@@ -282,6 +361,18 @@ private final class StubServerState: @unchecked Sendable {
     var rangeSkew: Int {
         get { lock.withLock { _rangeSkew } }
         set { lock.withLock { _rangeSkew = newValue } }
+    }
+    var contentRange: String? {
+        get { lock.withLock { _contentRange } }
+        set { lock.withLock { _contentRange = newValue } }
+    }
+    var ignoresRange: Bool {
+        get { lock.withLock { _ignoresRange } }
+        set { lock.withLock { _ignoresRange = newValue } }
+    }
+    var beforeResponse: (@Sendable () -> Void)? {
+        get { lock.withLock { _beforeResponse } }
+        set { lock.withLock { _beforeResponse = newValue } }
     }
     var ranges: [String?] {
         get { lock.withLock { _ranges } }
@@ -310,11 +401,13 @@ private final class StubModelProtocol: URLProtocol, @unchecked Sendable {
         let payload = state.payload
         var start = 0
         if let range, range.hasPrefix("bytes="), let value = Int(range.dropFirst(6).dropLast()) { start = value }
-        let status = state.status == 200 && start > 0 ? 206 : state.status
+        state.beforeResponse?()
+        let status = state.status == 200 && start > 0 && !state.ignoresRange ? 206 : state.status
         let body = status == 206 ? payload.suffix(from: start + state.rangeSkew) : payload
         var headers = ["Content-Length": "\(body.count)"]
         if status == 206 {
-            headers["Content-Range"] = "bytes \(start + state.rangeSkew)-\(payload.count - 1)/\(payload.count)"
+            headers["Content-Range"] = state.contentRange
+                ?? "bytes \(start + state.rangeSkew)-\(payload.count - 1)/\(payload.count)"
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         let delay = state.chunkDelay
