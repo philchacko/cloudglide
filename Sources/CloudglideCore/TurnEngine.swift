@@ -459,6 +459,10 @@ public actor TurnEngine {
         activeEpoch &+= 1
         activeTurnTask?.cancel()
         activeTurnTask = nil
+        if let streamState = activeStreamState {
+            activeStreamState = nil
+            await streamState.cancelRunningAction()
+        }
         cancelInFlightLiveObservation()
 
         pendingConfirmation = nil
@@ -661,6 +665,7 @@ public actor TurnEngine {
             let currentAppKey = Self.resolvedAppKey(for: frame)
 
             let streamState = StreamedStepState()
+            activeStreamState = streamState
             let mutationsSnapshot = completedMutations
             let activationsSnapshot = completedAppActivations
             let lastActivationSnapshot = lastCompletedAppActivation
@@ -869,7 +874,7 @@ public actor TurnEngine {
                     }
                     if !outcome.succeeded {
                         await desktop.releaseAllHeldInputs()
-                        if [.openApp, .focusApp, .move, .scroll].contains(action.kind), budgetedSteps + 1 < config.maxStepsPerTurn {
+                        if [.openApp, .focusApp, .move, .scroll].contains(action.kind) || outcome.safeToReplan, budgetedSteps + 1 < config.maxStepsPerTurn {
                             needsReplanAfterAction = true
                             break
                         }
@@ -1118,10 +1123,16 @@ public actor TurnEngine {
                 await emit(.actionStarted(action, screenPoint: screenPoint))
 
                 // Allow the non-key overlay to arrive and revalidate frame after animation or approval.
+                var preparationFailure: Error?
                 if isCoordinateAction, !isConsecutiveCanvasStroke, action.primaryPoint != nil, screenPoint != nil {
-                    let arrived = (try? await desktop.preparePointer(for: action, frame: frame, mapper: mapper)) ?? false
-                    if !arrived {
-                        try? await Task.sleep(for: .milliseconds(Self.preDispatchDwellMs))
+                    do {
+                        let glided = try await desktop.preparePointer(for: action, frame: frame, mapper: mapper)
+                        if !glided {
+                            try? await Task.sleep(for: .milliseconds(Self.preDispatchDwellMs))
+                        }
+                    } catch is CancellationError {
+                    } catch {
+                        preparationFailure = error
                     }
                 }
                 if isCancelled(epoch: epoch) {
@@ -1178,6 +1189,7 @@ public actor TurnEngine {
                 let actionStartMs = MonotonicClock.nowMs()
                 let outcome: ActionOutcome
                 do {
+                    if let preparationFailure { throw preparationFailure }
                     outcome = try await desktop.execute(action: action, frame: frame, mapper: mapper)
                 } catch {
                     outcome = ActionOutcome(
@@ -1201,7 +1213,8 @@ public actor TurnEngine {
                     await desktop.releaseAllHeldInputs()
                     // For openApp/focusApp and safe non-mutating move/scroll failures, let the model see the exact error and recover
                     // instead of hard-aborting; clicks and mutating inputs still fail-stop immediately to prevent duplicate clicks.
-                    if [.openApp, .focusApp, .move, .scroll].contains(action.kind), budgetedSteps + 1 < config.maxStepsPerTurn {
+                    // An executor marks other failures safeToReplan only when it knows nothing changed (for example a refused file drop).
+                    if [.openApp, .focusApp, .move, .scroll].contains(action.kind) || outcome.safeToReplan, budgetedSteps + 1 < config.maxStepsPerTurn {
                         needsReplanAfterAction = true
                         break
                     }
@@ -1340,6 +1353,8 @@ public actor TurnEngine {
     private static let minimumWaitMs = 10
     private static let maximumWaitMs = 5_000
     private static let maxConsecutiveEmptySteps = 2
+    /// Speculative-action slot of the step being decided, cancelled directly on interruption.
+    private var activeStreamState: StreamedStepState?
     /// Dwell before revalidating a coordinate action when the executor does not glide the pointer.
     private static let preDispatchDwellMs = 215
     private static let maxConsecutiveDuplicateSteps = 2
@@ -1519,7 +1534,9 @@ public actor TurnEngine {
                 self.toY = (action.toY ?? lastPt?.y).map { Int($0.rounded()) }
                 self.deltaX = strokes.isEmpty ? nil : strokes.count
                 self.deltaY = strokes.isEmpty ? nil : strokes.reduce(0) { $0 + $1.count }
-                if strokes.count > 1 || (strokes.first?.count ?? 0) > 2 {
+                if action.isFileDrop {
+                    self.text = "files:" + FileDrop.canonicalPaths(action.filePaths ?? []).joined(separator: "\n")
+                } else if strokes.count > 1 || (strokes.first?.count ?? 0) > 2 {
                     self.text = strokes.map { stroke in
                         let mid = stroke[stroke.count / 2]
                         return "\(stroke.count):\(Int(mid.x.rounded())),\(Int(mid.y.rounded()))"
@@ -2122,26 +2139,53 @@ public actor TurnEngine {
             recordedFirstActionFlag
         }
 
+        /// Claims the speculative slot. Fails once the slot is taken, the decision loop has taken
+        /// over, or the step was cancelled.
+        func reserve(index: Int) -> Bool {
+            guard !closed, dispatchedActionIndex == nil else { return false }
+            dispatchedActionIndex = index
+            return true
+        }
+
         func registerActionTask(index: Int, task: Task<StreamedActionExecution, Never>) -> Bool {
-            guard dispatchedActionIndex == nil else {
+            defer { resumeWaiters() }
+            guard !cancelled, dispatchedActionIndex == index, actionTask == nil else {
                 task.cancel()
                 return false
             }
-            dispatchedActionIndex = index
             actionTask = task
             return true
         }
 
         func cancelRunningAction() {
+            closed = true
+            cancelled = true
             actionTask?.cancel()
             actionTask = nil
+            resumeWaiters()
         }
 
+        /// Closes the slot and returns the speculative execution, waiting for a reserved one that
+        /// is still being set up so the decision loop never runs the same action a second time.
         func awaitCompletedAction() async -> StreamedActionExecution? {
+            closed = true
+            while dispatchedActionIndex != nil, actionTask == nil, !cancelled {
+                await withCheckedContinuation { reservationWaiters.append($0) }
+            }
             guard let task = actionTask else { return nil }
             let result = await task.value
             actionTask = nil
             return result
+        }
+
+        private var closed = false
+        private var cancelled = false
+        private var reservationWaiters: [CheckedContinuation<Void, Never>] = []
+
+        private func resumeWaiters() {
+            let waiters = reservationWaiters
+            reservationWaiters.removeAll()
+            waiters.forEach { $0.resume() }
         }
     }
 
@@ -2232,6 +2276,10 @@ public actor TurnEngine {
                 )
             }
 
+            // Claim the single speculative slot before any suspension, so the decision loop either
+            // waits for this execution or runs the action itself, never both.
+            guard await streamState.reserve(index: index) else { return }
+
             // Record true TTFA the instant the streamed action launches cursor/execution!
             intentToFirstActionSamples.append(MonotonicClock.nowMs() - turnStartMs)
             await streamState.markFirstActionRecorded()
@@ -2250,16 +2298,28 @@ public actor TurnEngine {
                         outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Engine released", durationMs: 0, cancelled: true)
                     )
                 }
+                let cancelledBeforePreparation = await self.isCancelled(epoch: epoch)
+                if Task.isCancelled || cancelledBeforePreparation {
+                    return StreamedActionExecution(
+                        index: index,
+                        outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)
+                    )
+                }
                 if hasExplicitPoint {
                     do {
-                        let arrived = (try? await desktopExec.preparePointer(for: action, frame: frame, mapper: mapper)) ?? false
-                        if !arrived {
+                        let glided = try await desktopExec.preparePointer(for: action, frame: frame, mapper: mapper)
+                        if !glided {
                             try await Task.sleep(for: .milliseconds(Self.preDispatchDwellMs))
                         }
-                    } catch {
+                    } catch is CancellationError {
                         return StreamedActionExecution(
                             index: index,
                             outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)
+                        )
+                    } catch {
+                        return StreamedActionExecution(
+                            index: index,
+                            outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: error.localizedDescription, durationMs: 0)
                         )
                     }
                 }

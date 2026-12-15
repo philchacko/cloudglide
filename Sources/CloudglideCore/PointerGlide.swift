@@ -9,7 +9,8 @@ import Foundation
 public struct PointerGlide: Sendable {
     /// Shortest visible travel, so short hops still read as motion instead of a jump.
     public static let minimumDuration: Double = 0.14
-    /// Longest travel, so long moves never hold up the action they lead into.
+    /// Longest travel, so long moves never hold up the action they lead into. `PointerTrajectory`
+    /// currently budgets at most 0.175 s, so this bound only matters if that budget grows.
     public static let maximumDuration: Double = 0.48
     /// Moves at or below this distance are delivered as a single event.
     public static let jumpDistance: Double = 2.0

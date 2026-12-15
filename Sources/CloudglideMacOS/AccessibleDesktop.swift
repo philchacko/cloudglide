@@ -360,6 +360,10 @@ public enum AccessibleDesktop {
             outcome = try await input.execute(action: clickAction, frame: ctx.frame, mapper: ctx.mapper)
         } catch is CancellationError {
             throw CancellationError()
+        } catch InputControlError.pointerDidNotArrive {
+            throw AccessibleDesktopError.uncertainOutcome(
+                "Did not click \"\(match.displayName)\": the pointer could not reach it."
+            )
         } catch {
             throw clickUncertain
         }
