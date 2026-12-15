@@ -665,6 +665,10 @@ public actor TurnEngine {
             let currentAppKey = Self.resolvedAppKey(for: frame)
 
             let streamState = StreamedStepState()
+            if isCancelled(epoch: epoch) {
+                cancelledTurns += 1
+                return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
+            }
             activeStreamState = streamState
             let mutationsSnapshot = completedMutations
             let activationsSnapshot = completedAppActivations
@@ -1124,6 +1128,7 @@ public actor TurnEngine {
 
                 // Allow the non-key overlay to arrive and revalidate frame after animation or approval.
                 var preparationFailure: Error?
+                var preparationCancelled = false
                 if isCoordinateAction, !isConsecutiveCanvasStroke, action.primaryPoint != nil, screenPoint != nil {
                     do {
                         let glided = try await desktop.preparePointer(for: action, frame: frame, mapper: mapper)
@@ -1131,11 +1136,13 @@ public actor TurnEngine {
                             try? await Task.sleep(for: .milliseconds(Self.preDispatchDwellMs))
                         }
                     } catch is CancellationError {
+                        preparationCancelled = true
                     } catch {
                         preparationFailure = error
                     }
                 }
-                if isCancelled(epoch: epoch) {
+                if preparationCancelled || isCancelled(epoch: epoch) {
+                    await desktop.releaseAllHeldInputs()
                     cancelledTurns += 1
                     return TurnResult(turnID: turnID, taskID: taskRecord.id, succeeded: false, cancelled: true, finalReply: "Cancelled", outcomes: allOutcomes, stepsExecuted: stepsExecuted)
                 }

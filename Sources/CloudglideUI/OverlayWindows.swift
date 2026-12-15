@@ -765,13 +765,13 @@ private final class AnnotationCanvasView: NSView {
 
     /// The input controller moves the real pointer; the sprite is drawn wherever the system
     /// reports it, so what the user sees is exactly where input is delivered. Tracking continues
-    /// through a drag after the pointer reaches its anchor and settles once the pointer rests.
+    /// through the press or drag that follows and settles once the pointer has rested with no
+    /// button held; the rest window covers the engine's revalidation before a press.
     private struct Follow {
-        static let restSeconds: CFTimeInterval = 0.3
+        static let restSeconds: CFTimeInterval = 0.8
 
         let destination: Point2D
         var previous: Point2D?
-        var reachedDestination = false
         var lastMotion: CFTimeInterval
     }
 
@@ -861,13 +861,13 @@ private final class AnnotationCanvasView: NSView {
 
         let mouse = CGEvent(source: nil)?.location ?? CGPoint(x: global.x, y: global.y)
         let start = Point2D(x: mouse.x, y: mouse.y)
-        if PointerGlide.hasArrived(start, at: global) {
-            sprite.update(tip: target)
-            settle()
-        } else if moving && AXIsProcessTrusted() {
+        if moving && AXIsProcessTrusted() {
             follow = Follow(destination: global, previous: nil, lastMotion: CACurrentMediaTime())
             sprite.update(tip: tip(for: start, destination: global))
             startTicks()
+        } else if PointerGlide.hasArrived(start, at: global) {
+            sprite.update(tip: target)
+            settle()
         } else {
             let glide = PointerGlide(start: start, target: global, displays: displays, reduceMotion: reduced)
             if glide.animates {
@@ -946,11 +946,8 @@ private final class AnnotationCanvasView: NSView {
         if var follow {
             guard let location = CGEvent(source: nil)?.location else { return }
             let point = Point2D(x: location.x, y: location.y)
-            if PointerGlide.hasArrived(point, at: follow.destination) {
-                follow.reachedDestination = true
-            }
             if let previous = follow.previous, previous == point {
-                if follow.reachedDestination, NSEvent.pressedMouseButtons == 0,
+                if NSEvent.pressedMouseButtons == 0,
                    now - follow.lastMotion >= Follow.restSeconds {
                     self.follow = nil
                     sprite.update(tip: tip(for: point, destination: follow.destination))

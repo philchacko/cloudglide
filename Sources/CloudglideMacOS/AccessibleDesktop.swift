@@ -262,6 +262,29 @@ public enum AccessibleDesktop {
             return nil
         }
 
+        // The control moved while the pointer travelled: follow it, then revalidate with the
+        // pointer on the new point so the last hit-test always sees the final position.
+        if !PointerGlide.hasArrived(fresh.point, at: match.targetPoint) {
+            do {
+                try await input.glidePointer(to: fresh.point)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return nil
+            }
+            guard let settled = try await revalidateAndAssessTarget(
+                match: match,
+                userText: userText,
+                app: app,
+                safety: safety,
+                displays: activeDisplays,
+                forClick: shouldClick
+            ), PointerGlide.hasArrived(settled.point, at: fresh.point) else {
+                return nil
+            }
+            fresh = settled
+        }
+
         if !shouldClick {
             let moveDisplays = ScreenCaptureService.enumerateDisplays()
             let effectiveDisplays = moveDisplays.isEmpty ? activeDisplays : moveDisplays
