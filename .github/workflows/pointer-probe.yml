@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  SKIP_PROBES: '1'
+
 jobs:
   probe:
     runs-on: xcode-27
@@ -22,8 +25,12 @@ jobs:
           package.targets.append(.executableTarget(name: "PointerProbe", dependencies: ["CloudglideCore", "CloudglideMacOS"], path: ".validation/probe", swiftSettings: [.define("NEW_PIPELINE")]))
           package.products.append(.executable(name: "pointer-probe", targets: ["PointerProbe"]))
           SWIFT
+          package_line='package.targets.append(.executableTarget(name: "CadenceExp", dependencies: ["CloudglideCore"], path: ".validation/exp")); package.products.append(.executable(name: "cadence-exp", targets: ["CadenceExp"]))'
+          echo "$package_line" >> Package.swift
           swift build -c release --product pointer-probe
+          swift build -c release --product cadence-exp
           cp .build/release/pointer-probe "$RUNNER_TEMP/probe-after"
+          cp .build/release/cadence-exp "$RUNNER_TEMP/cadence-exp"
           git checkout Package.swift
       - name: Build the base probe
         run: |
@@ -40,7 +47,12 @@ jobs:
       - name: Environment
         run: |
           sw_vers; system_profiler SPDisplaysDataType | sed -n 1,40p || true
+      - name: Cadence experiment
+        run: |
+          defaults write com.apple.universalaccess reduceMotion -bool false || true
+          "$RUNNER_TEMP/cadence-exp"
       - name: Run probes
+        if: ${{ env.SKIP_PROBES != '1' }}
         run: |
           mkdir -p probe-out
           defaults read com.apple.universalaccess reduceMotion || true
