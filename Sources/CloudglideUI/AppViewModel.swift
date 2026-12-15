@@ -591,10 +591,12 @@ public final class CloudglideViewModel: ObservableObject {
         modelDownloadTask = Task { [weak self, sttProvider] in
             await previous?.value
             do {
-                try await VoiceModelDownloader.download(model) { [weak self] fraction in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.modelDownloadAttempt == attempt else { return }
-                        self.modelDownloadProgress = fraction
+                if !model.isInstalled {
+                    try await VoiceModelDownloader.download(model) { [weak self] fraction in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.modelDownloadAttempt == attempt else { return }
+                            self.modelDownloadProgress = fraction
+                        }
                     }
                 }
                 guard let self else { return }

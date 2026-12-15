@@ -102,7 +102,7 @@ enum VoiceModelDownloadTests {
         }
 
         for header in ["bytes 1000-5/\(data.count)", "bytes 1000-\(data.count - 1)/\(data.count + 1)",
-                       "bytes 1000-garbage/\(data.count)", "items 1000-\(data.count - 1)/\(data.count)"] {
+                       "bytes 1000-garbage/\(data.count)", "bytes 1000--\(data.count - 1)//\(data.count)", "items 1000-\(data.count - 1)/\(data.count)"] {
             try data.prefix(1000).write(to: partial)
             StubModelProtocol.state.contentRange = header
             do {
@@ -135,6 +135,19 @@ enum VoiceModelDownloadTests {
             try await download()
             throw TestFailure(message: "A prefix that changed after hashing was resumed")
         } catch VoiceModelDownloadError.invalidRange {}
+        try expect(!FileManager.default.fileExists(atPath: partial.path))
+        try expect(!FileManager.default.fileExists(atPath: destination.path))
+
+        var tampered = data.prefix(1000)
+        tampered[tampered.startIndex] ^= 0xFF
+        try data.prefix(1000).write(to: partial)
+        StubModelProtocol.state.beforeResponse = { [tampered] in
+            try? tampered.write(to: partial)
+        }
+        do {
+            try await download()
+            throw TestFailure(message: "A prefix rewritten after hashing was installed")
+        } catch VoiceModelDownloadError.checksumMismatch {}
         try expect(!FileManager.default.fileExists(atPath: partial.path))
         try expect(!FileManager.default.fileExists(atPath: destination.path))
     }

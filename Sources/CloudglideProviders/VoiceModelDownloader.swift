@@ -55,16 +55,21 @@ public enum VoiceModelDownloader {
         let session = URLSession(configuration: configuration, delegate: transfer, delegateQueue: transfer.queue)
         defer { session.invalidateAndCancel() }
 
-        let digest = try await transfer.run(session.dataTask(with: request))
+        var digest = try await transfer.run(session.dataTask(with: request))
+        if offset > 0 && digest == model.expectedSHA256 {
+            var whole = SHA256()
+            _ = try hashContents(of: partial, into: &whole)
+            digest = hexDigest(whole)
+        }
         guard digest == model.expectedSHA256 else {
             try? fileManager.removeItem(at: partial)
             throw VoiceModelDownloadError.checksumMismatch
         }
-        try Task.checkCancellation()
         return try promote(partial, to: destination)
     }
 
     private static func promote(_ partial: URL, to destination: URL) throws -> URL {
+        try Task.checkCancellation()
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: destination.path) {
             try fileManager.removeItem(at: destination)
@@ -228,11 +233,13 @@ public enum VoiceModelDownloader {
             guard let header else { return nil }
             let parts = header.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
             guard parts.count == 2, parts[0].lowercased() == "bytes" else { return nil }
-            let rangeAndLength = parts[1].split(separator: "/")
+            let rangeAndLength = parts[1].split(separator: "/", omittingEmptySubsequences: false)
             guard rangeAndLength.count == 2 else { return nil }
-            let bounds = rangeAndLength[0].split(separator: "-")
-            guard bounds.count == 2, let first = Int64(bounds[0]), let last = Int64(bounds[1]),
-                  let length = Int64(rangeAndLength[1]), first <= last, last < length else { return nil }
+            let bounds = rangeAndLength[0].split(separator: "-", omittingEmptySubsequences: false)
+            let fields = bounds + [rangeAndLength[1]]
+            guard bounds.count == 2, fields.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+                  let first = Int64(bounds[0]), let last = Int64(bounds[1]), let length = Int64(rangeAndLength[1]),
+                  first <= last, last < length else { return nil }
             return (first, last, length)
         }
 
