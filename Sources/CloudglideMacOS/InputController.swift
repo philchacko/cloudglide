@@ -6,7 +6,7 @@ import CloudglideCore
 
 public enum InputControlError: Error, LocalizedError, Sendable {
     private static func describe(_ value: Double) -> String {
-        value.isFinite ? String(Int(value.rounded())) : "invalid"
+        value.isFinite ? String(format: "%.0f", value) : "invalid"
     }
 
     case accessibilityDenied
@@ -124,7 +124,8 @@ public actor MacOSInputController: DesktopToolExecutor {
     public func preparePointer(for action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> Bool {
         preparedTarget = nil
         guard Self.leadsWithPointerMove(action), AXIsProcessTrusted() else { return false }
-        let point = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
+        let anchor = action.primaryPoint
+        let point = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
         try await glidePointer(to: point)
         preparedTarget = (action.id, point)
         return true
@@ -139,15 +140,16 @@ public actor MacOSInputController: DesktopToolExecutor {
         try await glidePointer(to: CGPoint(x: point.x, y: point.y))
     }
 
-    /// Actions whose explicit x/y is where the pointer travels before anything is pressed.
-    /// Multi-point drags start on their first stroke sample instead and are excluded.
+    /// Actions whose anchor (`primaryPoint`, the same point execution resolves) is where the
+    /// pointer travels before anything is pressed. Drags need an explicit source; multi-point
+    /// drags and file drops position the pointer themselves and are excluded.
     public static func leadsWithPointerMove(_ action: DesktopAction) -> Bool {
-        guard action.x != nil, action.y != nil else { return false }
         switch action.kind {
         case .click, .doubleClick, .rightClick, .move:
-            return true
+            return action.primaryPoint != nil
         case .drag:
-            return !action.isFileDrop && (action.points?.count ?? 0) < 3 && (action.strokes?.isEmpty ?? true)
+            return action.x != nil && action.y != nil && !action.isFileDrop
+                && (action.points?.count ?? 0) < 3 && (action.strokes?.isEmpty ?? true)
         default:
             return false
         }
@@ -234,13 +236,20 @@ public actor MacOSInputController: DesktopToolExecutor {
             }
             let start = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
             let end = try resolvePoint(x: action.toX, y: action.toY, frame: frame, mapper: mapper)
-            try await bringPointer(to: start, for: action.id)
-            let steps = DragGesturePlanner.plan(
+            var steps = DragGesturePlanner.plan(
                 from: Point2D(x: start.x, y: start.y),
                 to: Point2D(x: end.x, y: end.y),
                 bounds: frame.display.cgBounds
             )
             let dragPasteboardBefore = await MainActor.run { NSPasteboard(name: .drag).changeCount }
+            try await bringPointer(to: start, for: action.id)
+            // The glide already brought the pointer to the source. Re-posting the approach move
+            // would silently undo a takeover; keep only its settle before the press, which
+            // confirms the pointer is still there.
+            if let approach = steps.first, approach.event == .move, approach.phase == .approach {
+                steps.removeFirst()
+                try await Task.sleep(nanoseconds: UInt64(approach.pauseAfterMs * 1_000_000))
+            }
             try await performDragGesture(steps)
             let startedSession = await MainActor.run { NSPasteboard(name: .drag).changeCount } != dragPasteboardBefore
             let sessionNote = startedSession ? "; a drag-and-drop session started" : ""
