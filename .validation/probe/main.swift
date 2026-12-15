@@ -51,7 +51,7 @@ final class Fixture: NSView {
         flight = nil
         let mouse = CGEvent(source: nil)?.location ?? .zero
         let start = Point2D(x: mouse.x, y: mouse.y)
-        if hypot(global.x - start.x, global.y - start.y) > 2,
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, hypot(global.x - start.x, global.y - start.y) > 2,
            let path = PointerTrajectory(start: start, target: global, displays: displays) {
             flight = Flight(path: path, destination: global, start: CACurrentMediaTime())
             if link == nil { let l = view.displayLink(target: self, selector: #selector(tick)); l.add(to: .main, forMode: .common); link = l }
@@ -125,7 +125,7 @@ func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
     app.setActivationPolicy(.regular)
     let screen = NSScreen.main!
     let window = NSWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-    window.level = .floating
+    window.level = .screenSaver
     let fixture = Fixture(frame: CGRect(origin: .zero, size: screen.frame.size))
     window.contentView = fixture
     window.makeKeyAndOrderFront(nil)
@@ -162,7 +162,7 @@ func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
 
     Task { @MainActor in
         try? await Task.sleep(for: .seconds(1.5))
-        print("AXIsProcessTrusted=\(AXIsProcessTrusted()) mode=\(mode) load=\(load) trials=\(trials) display=\(b) scale=\(screen.backingScaleFactor) fps=\(screen.maximumFramesPerSecond)")
+        print("AXIsProcessTrusted=\(AXIsProcessTrusted()) mode=\(mode) load=\(load) trials=\(trials) display=\(b) scale=\(screen.backingScaleFactor) fps=\(screen.maximumFramesPerSecond) reduceMotion=\(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)")
         var results: [[String: Any]] = []
         for i in 0..<trials {
             let target = Point2D(x: (b.minX + 40 + Double.random(in: 0..<(b.width - 80))).rounded(), y: (b.minY + 40 + Double.random(in: 0..<(b.height - 80))).rounded())

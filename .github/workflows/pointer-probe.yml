@@ -43,12 +43,17 @@ jobs:
       - name: Run probes
         run: |
           mkdir -p probe-out
+          defaults read com.apple.universalaccess reduceMotion || true
+          defaults write com.apple.universalaccess reduceMotion -bool false || true
+          defaults read com.apple.universalaccess reduceMotion || true
           (screencapture -v -V 20 -x probe-out/after-heavy.mov >/dev/null 2>&1 &) || true
           for load in idle moderate heavy; do
             "$RUNNER_TEMP/probe-after" after $load ${TRIALS:-60} probe-out/after-$load.json || echo "after $load failed $?"
             "$RUNNER_TEMP/probe-before" before-engine $load ${TRIALS:-60} probe-out/before-engine-$load.json || echo "before-engine $load failed $?"
             "$RUNNER_TEMP/probe-before" before-ax $load ${TRIALS:-60} probe-out/before-ax-$load.json || echo "before-ax $load failed $?"
           done
+          defaults write com.apple.universalaccess reduceMotion -bool true || true
+          "$RUNNER_TEMP/probe-after" after idle 30 probe-out/after-reduced-motion.json || true
           ls -la probe-out
       - uses: actions/upload-artifact@v4
         if: always()
