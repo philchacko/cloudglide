@@ -56,16 +56,17 @@ func threadSleep(_ name: String, realtime: Bool, done: @escaping () -> Void) {
         if realtime {
             var info = mach_timebase_info_data_t(); mach_timebase_info(&info)
             let toAbs = { (ns: Double) in UInt32(ns * Double(info.denom) / Double(info.numer)) }
+            let policyCount = MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.size
             var policy = thread_time_constraint_policy_data_t(period: toAbs(8_333_333), computation: toAbs(1_000_000), constraint: toAbs(2_000_000), preemptible: 1)
-            let r = withUnsafeMutablePointer(to: &policy) { p in p.withMemoryRebound(to: integer_t.self, capacity: Int(THREAD_TIME_CONSTRAINT_POLICY_COUNT)) {
-                thread_policy_set(pthread_mach_thread_np(pthread_self()), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0, mach_msg_type_number_t(THREAD_TIME_CONSTRAINT_POLICY_COUNT)) } }
+            let r = withUnsafeMutablePointer(to: &policy) { p in p.withMemoryRebound(to: integer_t.self, capacity: policyCount) {
+                thread_policy_set(pthread_mach_thread_np(pthread_self()), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0, mach_msg_type_number_t(policyCount)) } }
             print("time constraint policy result=\(r)")
         }
         let r = Runner(name)
         while r.tick() { Thread.sleep(forTimeInterval: 1.0 / 120.0) }
         DispatchQueue.main.async(execute: done)
     }
-    t.qualityOfService = .userInteractive; t.start()
+    t.qualityOfService = QualityOfService.userInteractive; t.start()
 }
 
 final class CVBox { var runner: Runner; var link: CVDisplayLink?; var done: () -> Void
@@ -111,7 +112,7 @@ final class MainLink: NSObject { let runner = Runner("main CADisplayLink (old ov
             w.contentView!.displayLink(target: m, selector: #selector(MainLink.tick(_:))).add(to: .main, forMode: .common)
             objc_setAssociatedObject(w, "m", m, .OBJC_ASSOCIATION_RETAIN) } },
     ]
-    func next(_ k: Int) { if k == steps.count { exit(0) }; steps[k] { next(k + 1) } }
+    func next(_ k: Int) { if k == steps.count { exit(0) }; steps[k]({ next(k + 1) }) }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { next(0) }
     app.run()
 }
