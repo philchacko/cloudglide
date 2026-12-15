@@ -1,0 +1,57 @@
+name: Pointer probe
+
+on:
+  push:
+    branches: ['validate/**']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the fixed probe
+        run: |
+          cat >> Package.swift <<'SWIFT'
+          package.targets.append(.executableTarget(name: "PointerProbe", dependencies: ["CloudglideCore", "CloudglideMacOS"], path: ".validation/probe", swiftSettings: [.define("NEW_PIPELINE")]))
+          package.products.append(.executable(name: "pointer-probe", targets: ["PointerProbe"]))
+          SWIFT
+          swift build -c release --product pointer-probe
+          cp .build/release/pointer-probe "$RUNNER_TEMP/probe-after"
+          git checkout Package.swift
+      - name: Build the base probe
+        run: |
+          git worktree add "$RUNNER_TEMP/base" e2c13a8
+          mkdir -p "$RUNNER_TEMP/base/.validation/probe"
+          cp .validation/probe/main.swift "$RUNNER_TEMP/base/.validation/probe/"
+          cd "$RUNNER_TEMP/base"
+          cat >> Package.swift <<'SWIFT'
+          package.targets.append(.executableTarget(name: "PointerProbe", dependencies: ["CloudglideCore", "CloudglideMacOS"], path: ".validation/probe"))
+          package.products.append(.executable(name: "pointer-probe", targets: ["PointerProbe"]))
+          SWIFT
+          swift build -c release --product pointer-probe
+          cp .build/release/pointer-probe "$RUNNER_TEMP/probe-before"
+      - name: Environment
+        run: |
+          sw_vers; system_profiler SPDisplaysDataType | sed -n 1,40p || true
+      - name: Run probes
+        run: |
+          mkdir -p probe-out
+          (screencapture -v -V 20 -x probe-out/after-heavy.mov >/dev/null 2>&1 &) || true
+          for load in idle moderate heavy; do
+            "$RUNNER_TEMP/probe-after" after $load ${TRIALS:-60} probe-out/after-$load.json || echo "after $load failed $?"
+            "$RUNNER_TEMP/probe-before" before-engine $load ${TRIALS:-60} probe-out/before-engine-$load.json || echo "before-engine $load failed $?"
+            "$RUNNER_TEMP/probe-before" before-ax $load ${TRIALS:-60} probe-out/before-ax-$load.json || echo "before-ax $load failed $?"
+          done
+          ls -la probe-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pointer-probe
+          path: probe-out
