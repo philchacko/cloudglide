@@ -5,8 +5,8 @@ import Foundation
 /// Precedence follows section 11 of https://semver.org/spec/v2.0.0.html: build metadata is
 /// ignored, a pre-release ranks below its normal version, numeric identifiers compare
 /// numerically and rank below alphanumeric identifiers, and a longer identifier list wins
-/// when every preceding identifier is equal. Equality is precedence equality. Numeric pre-release
-/// identifiers have no size limit; MAJOR, MINOR and PATCH must fit in `Int`, as in earlier releases.
+/// when every preceding identifier is equal. Equality is precedence equality. Numbers have no size
+/// limit; the release scripts separately cap published versions so that 0.6.0 clients can read them.
 public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
     public enum Identifier: Comparable, Sendable, CustomStringConvertible {
         /// Canonical decimal digits, compared by length and then digit by digit.
@@ -29,13 +29,16 @@ public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
         }
     }
 
-    public let major: Int
-    public let minor: Int
-    public let patch: Int
+    /// MAJOR, MINOR and PATCH as canonical decimal digits.
+    private let core: [Identifier]
     public let prerelease: [Identifier]
     public let build: [String]
 
     public var isPrerelease: Bool { !prerelease.isEmpty }
+    /// The numeric components, or nil for a component that does not fit in `Int`.
+    public var major: Int? { Int(core[0].description) }
+    public var minor: Int? { Int(core[1].description) }
+    public var patch: Int? { Int(core[2].description) }
 
     /// Parses `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]` and returns nil for anything else,
     /// including a leading "v", surrounding whitespace and leading zeros in numeric identifiers.
@@ -54,7 +57,7 @@ public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
             for identifier in identifiers {
                 guard Self.isIdentifier(identifier) else { return nil }
                 if identifier.utf8.allSatisfy(Self.isDigit) {
-                    guard identifier == "0" || identifier.first != "0" else { return nil }
+                    guard Self.isNumber(identifier) else { return nil }
                     prerelease.append(.numeric(String(identifier)))
                 } else {
                     prerelease.append(.alphanumeric(String(identifier)))
@@ -63,19 +66,14 @@ public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
             remainder = remainder[..<dash]
         }
         let core = remainder.split(separator: ".", omittingEmptySubsequences: false)
-        guard core.count == 3,
-              let major = Self.number(core[0]),
-              let minor = Self.number(core[1]),
-              let patch = Self.number(core[2]) else { return nil }
-        self.major = major
-        self.minor = minor
-        self.patch = patch
+        guard core.count == 3, core.allSatisfy(Self.isNumber) else { return nil }
+        self.core = core.map { .numeric(String($0)) }
         self.prerelease = prerelease
         self.build = build
     }
 
     public var description: String {
-        var text = "\(major).\(minor).\(patch)"
+        var text = core.map(\.description).joined(separator: ".")
         if isPrerelease { text += "-" + prerelease.map(\.description).joined(separator: ".") }
         if !build.isEmpty { text += "+" + build.joined(separator: ".") }
         return text
@@ -86,9 +84,7 @@ public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
     }
 
     public static func < (lhs: Self, rhs: Self) -> Bool {
-        let left = [lhs.major, lhs.minor, lhs.patch]
-        let right = [rhs.major, rhs.minor, rhs.patch]
-        if left != right { return left.lexicographicallyPrecedes(right) }
+        if lhs.core != rhs.core { return lhs.core.lexicographicallyPrecedes(rhs.core) }
         switch (lhs.isPrerelease, rhs.isPrerelease) {
         case (false, _): return false
         case (true, false): return true
@@ -102,9 +98,8 @@ public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
         !text.isEmpty && text.utf8.allSatisfy { isDigit($0) || (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || $0 == 0x2D }
     }
 
-    /// A numeric identifier: ASCII digits without a leading zero that fit in `Int`.
-    private static func number(_ text: Substring) -> Int? {
-        guard !text.isEmpty, text.utf8.allSatisfy(isDigit), text == "0" || text.first != "0" else { return nil }
-        return Int(text)
+    /// A numeric identifier: ASCII digits without a leading zero.
+    private static func isNumber(_ text: Substring) -> Bool {
+        !text.isEmpty && text.utf8.allSatisfy(isDigit) && (text == "0" || text.first != "0")
     }
 }

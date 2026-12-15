@@ -39,6 +39,7 @@ public struct ReleaseUpdate: Sendable {
             let name: String?
             let browser_download_url: String?
             let size: Int?
+            /// Nil when absent or null; an empty string when present but not a string.
             let digest: String?
 
             private enum CodingKeys: String, CodingKey { case name, browser_download_url, size, digest }
@@ -48,12 +49,16 @@ public struct ReleaseUpdate: Sendable {
                 name = try? fields?.decode(String.self, forKey: .name)
                 browser_download_url = try? fields?.decode(String.self, forKey: .browser_download_url)
                 size = try? fields?.decode(Int.self, forKey: .size)
-                digest = try? fields?.decode(String.self, forKey: .digest)
+                if let fields, fields.contains(.digest), (try? fields.decodeNil(forKey: .digest)) == false {
+                    digest = (try? fields.decode(String.self, forKey: .digest)) ?? ""
+                } else {
+                    digest = nil
+                }
             }
         }
         let tag_name: String
-        let draft: Bool?
-        let prerelease: Bool?
+        /// True only when both flags are absent, null or false. A flag of another type is not trusted.
+        let stable: Bool
         let assets: [Asset]
 
         private enum CodingKeys: String, CodingKey { case tag_name, draft, prerelease, assets }
@@ -61,8 +66,11 @@ public struct ReleaseUpdate: Sendable {
         init(from decoder: any Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             tag_name = try fields.decode(String.self, forKey: .tag_name)
-            draft = try? fields.decode(Bool.self, forKey: .draft)
-            prerelease = try? fields.decode(Bool.self, forKey: .prerelease)
+            func isFalse(_ key: CodingKeys) -> Bool {
+                guard fields.contains(key), (try? fields.decodeNil(forKey: key)) == false else { return true }
+                return (try? fields.decode(Bool.self, forKey: key)) == false
+            }
+            stable = isFalse(.draft) && isFalse(.prerelease)
             assets = (try? fields.decode([Asset].self, forKey: .assets)) ?? []
         }
     }
@@ -72,8 +80,8 @@ public struct ReleaseUpdate: Sendable {
     public static func available(in data: Data, current: String,
                                  downloadBase: String = Self.downloadBase) throws -> Self? {
         guard let info = try? JSONDecoder().decode(Release.self, from: data) else { throw Failure.badMetadata }
-        guard info.draft != true, info.prerelease != true else {
-            log.info("Skipping release \(info.tag_name, privacy: .public): draft or prerelease")
+        guard info.stable else {
+            log.info("Skipping release \(info.tag_name, privacy: .public): draft, prerelease or unreadable flags")
             return nil
         }
         let tag = info.tag_name
@@ -120,8 +128,10 @@ public struct ReleaseUpdate: Sendable {
     private static func digest(_ text: String?) throws -> Digest {
         guard let text else { return .absent }
         let parts = text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-        guard parts.count == 2, !parts[1].isEmpty,
-              !parts[0].isEmpty, parts[0].utf8.allSatisfy({ (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2D })
+        guard parts.count == 2,
+              !parts[0].isEmpty, parts[0].utf8.allSatisfy({ (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2D }),
+              !parts[1].isEmpty, parts[1].utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x5A).contains($0) ||
+                  (0x61...0x7A).contains($0) || $0 == 0x2B || $0 == 0x2F || $0 == 0x3D || $0 == 0x2D || $0 == 0x5F })
         else { throw Failure.verification }
         if parts[0] == "sha256" { return .sha256(try parseDigest(String(parts[1]))) }
         return .unsupported(String(parts[0]))

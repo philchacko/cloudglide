@@ -74,8 +74,7 @@ enum ReleaseUpdateTests {
         }
         let invalid = ["", "1", "1.2", "1.2.3.4", "v1.2.3", " 1.2.3", "1.2.3 ", "01.2.3", "1.02.3", "1.2.03",
                        "1.2.3-", "1.2.3+", "1.2.3-rc..1", "1.2.3-rc.01", "1.2.3-rc_1", "1.2.3+build..1",
-                       "1.2.3-é", "-1.2.3", "1.-2.3", "1.2.3-rc.1+", "99999999999999999999.0.0", "1.2.x",
-                       "1.2.3-rc.00"]
+                       "1.2.3-é", "-1.2.3", "1.-2.3", "1.2.3-rc.1+", "1.2.x", "1.2.3-rc.00", "00.1.2"]
         for text in invalid where SemanticVersion(text) != nil {
             throw TestFailure(message: "\(text.debugDescription) should not parse")
         }
@@ -104,10 +103,14 @@ enum ReleaseUpdateTests {
         }
         try expect(try require(SemanticVersion("0.7.0-rc.9")) < require(SemanticVersion("0.7.0-rc.10")),
                    "Numeric identifiers must compare numerically")
-        // Numeric pre-release identifiers have no size limit and still compare as numbers.
+        // Numbers have no size limit and still compare numerically.
         let huge = try ["1.0.0-rc.9223372036854775807", "1.0.0-rc.9223372036854775808",
-                        "1.0.0-rc.10000000000000000000000", "1.0.0"].map { try require(SemanticVersion($0)) }
-        try expect(huge[0] < huge[1] && huge[1] < huge[2] && huge[2] < huge[3], "Large numeric identifiers must order numerically")
+                        "1.0.0-rc.10000000000000000000000", "1.0.0", "9223372036854775807.0.0",
+                        "9223372036854775808.0.0", "10000000000000000000000.0.0"].map { try require(SemanticVersion($0)) }
+        for (lower, higher) in zip(huge, huge.dropFirst()) {
+            try expect(lower < higher, "\(lower) must precede \(higher)")
+        }
+        try expect(huge[5].major == nil && huge[4].major == Int.max, "Components beyond Int must parse but have no Int value")
         try expectEqual(try ReleaseUpdate.available(in: feed("v1.0.0", digest: "sha256:" + hash),
                                                     current: "1.0.0-rc.9223372036854775808")?.version, "1.0.0")
         try expect(try require(SemanticVersion("1.0.0-9")) < require(SemanticVersion("1.0.0-a")),
@@ -151,9 +154,30 @@ enum ReleaseUpdateTests {
         let sha512 = try ReleaseUpdate.available(in: feed(digest: "sha512:" + hash + hash, sidecar: true), current: "0.6.0")
         try expect(sha512?.digest == nil && sha512?.checksumURL != nil, "An unknown digest must fall back to the checksum file")
         try expectFailure(try feed(digest: "sha512:" + hash), current: "0.6.0", "An unknown digest without a checksum file must be rejected")
-        for malformed in ["", "sha256", "sha256:", ":" + hash, "SHA 256:" + hash, hash] {
+        for malformed in ["", "sha256", "sha256:", ":" + hash, "SHA 256:" + hash, hash, "sha512: ", "sha512::", "sha512:a b"] {
             try expectFailure(try feed(digest: malformed, sidecar: true), current: "0.6.0", "Digest \(malformed.debugDescription) must be rejected")
         }
+        var numericDigest = try JSONSerialization.jsonObject(with: feed(sidecar: true)) as! [String: Any]
+        var assets = numericDigest["assets"] as! [[String: Any]]
+        assets[0]["digest"] = 42
+        numericDigest["assets"] = assets
+        try expectFailure(try JSONSerialization.data(withJSONObject: numericDigest), current: "0.6.0",
+                          "A digest that is not a string must be rejected")
+        assets[0]["digest"] = NSNull()
+        numericDigest["assets"] = assets
+        try expect(try ReleaseUpdate.available(in: JSONSerialization.data(withJSONObject: numericDigest), current: "0.6.0")?.checksumURL != nil,
+                   "A null digest must use the checksum file")
+        // Channel flags of an unexpected type are not trusted as stable.
+        for (key, value) in [("prerelease", "true" as Any), ("draft", 1 as Any), ("prerelease", "false" as Any)] {
+            var release = try JSONSerialization.jsonObject(with: feed(digest: "sha256:" + hash)) as! [String: Any]
+            release[key] = value
+            try expect(try ReleaseUpdate.available(in: JSONSerialization.data(withJSONObject: release), current: "0.6.0") == nil,
+                       "\(key)=\(value) must be skipped")
+        }
+        var nullFlags = try JSONSerialization.jsonObject(with: feed(digest: "sha256:" + hash)) as! [String: Any]
+        nullFlags["draft"] = NSNull()
+        nullFlags["prerelease"] = NSNull()
+        try expectEqual(try ReleaseUpdate.available(in: JSONSerialization.data(withJSONObject: nullFlags), current: "0.6.0")?.version, "0.10.0")
         // An asset of an unexpected shape is ignored: it neither breaks an ineligible release nor hides a valid download.
         let odd: [String: Any] = ["name": 7, "size": "large", "browser_download_url": NSNull()]
         for tag in ["nightly", "v0.10.0-rc.1"] {
