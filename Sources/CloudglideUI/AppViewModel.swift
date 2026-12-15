@@ -590,7 +590,7 @@ public final class CloudglideViewModel: ObservableObject {
                 }
             }
             do {
-                try await VoiceModelDownloader.download(model) { fraction in
+                try await VoiceModelDownloader.download(model) { [weak self] fraction in
                     Task { @MainActor [weak self] in
                         guard let self, self.modelDownloadProgress != nil else { return }
                         self.modelDownloadProgress = fraction
