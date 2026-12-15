@@ -119,6 +119,8 @@ CLI commands that send screen context (`run`, `demo`, `benchmark`) require `--sh
 ## Documentation
 
 - [Architecture & Measurements](docs/ARCHITECTURE.md)
+- [Changelog](CHANGELOG.md) lists published changes and work queued for the next release.
+- [Release policy](docs/RELEASING.md) explains when to ship and how to [check a candidate](.github/ISSUE_TEMPLATE/release.md).
 
 ## License
 
