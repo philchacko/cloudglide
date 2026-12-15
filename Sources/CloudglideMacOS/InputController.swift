@@ -718,12 +718,13 @@ public actor MacOSInputController: DesktopToolExecutor {
     }
 }
 
-/// Delivers a glide's pointer samples from a dedicated user-interactive thread.
+/// Delivers a glide's pointer samples from a short-lived time-constrained thread.
 ///
-/// Swift concurrency sleeps are coalesced aggressively (about 35 ms per step was measured on a
-/// macOS 26 runner), which turns a 150 ms glide into four visible jumps. A dedicated thread keeps
-/// the cadence near the display rate, and each sample is computed from elapsed time, so a late
-/// wake skips ahead rather than slowing the motion. The final sample is always the target.
+/// Swift concurrency and ordinary thread sleeps are coalesced (30-40 ms per step was measured on
+/// a macOS 26 runner), which turns a 150 ms glide into a few visible jumps. A thread with a
+/// time-constraint policy wakes at its 120 Hz deadlines (8.4 ms median, 12.4 ms worst on the same
+/// runner) independently of the main thread. Each sample is computed from elapsed time, so a late
+/// wake skips ahead rather than slowing the motion, and the final sample is always the target.
 private final class PointerGlideRunner: @unchecked Sendable {
     private static let frameNanoseconds: UInt64 = 8_333_333
 
@@ -741,6 +742,7 @@ private final class PointerGlideRunner: @unchecked Sendable {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 let thread = Thread { [self] in
+                    Self.requestFrameDeadlines()
                     continuation.resume(with: Result { try deliver() })
                 }
                 thread.qualityOfService = .userInteractive
@@ -762,11 +764,7 @@ private final class PointerGlideRunner: @unchecked Sendable {
             post(glide.position(at: elapsed))
             if glide.isFinished(at: elapsed) { return }
             frame = max(frame + 1, (now - began) / Self.frameNanoseconds + 1)
-            let next = began + frame * Self.frameNanoseconds
-            let current = DispatchTime.now().uptimeNanoseconds
-            if next > current {
-                Thread.sleep(forTimeInterval: Double(next - current) / 1e9)
-            }
+            Self.wait(until: began + frame * Self.frameNanoseconds)
         }
     }
 
@@ -777,5 +775,39 @@ private final class PointerGlideRunner: @unchecked Sendable {
         }
         event.setIntegerValueField(.eventSourceUserData, value: MacOSInputController.syntheticEventMarker)
         event.post(tap: .cghidEventTap)
+    }
+
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    private static func machTicks(nanoseconds: UInt64) -> UInt64 {
+        nanoseconds * UInt64(timebase.denom) / UInt64(timebase.numer)
+    }
+
+    /// Sleeps until an uptime deadline in nanoseconds, the clock `DispatchTime` reports.
+    private static func wait(until deadline: UInt64) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard deadline > now else { return }
+        mach_wait_until(mach_absolute_time() + machTicks(nanoseconds: deadline - now))
+    }
+
+    /// Asks the scheduler for a periodic real-time slot: about 1 ms of work every frame. If the
+    /// request is refused the thread keeps its user-interactive QoS and the motion stays time-based.
+    private static func requestFrameDeadlines() {
+        var policy = thread_time_constraint_policy_data_t(
+            period: UInt32(machTicks(nanoseconds: frameNanoseconds)),
+            computation: UInt32(machTicks(nanoseconds: 1_000_000)),
+            constraint: UInt32(machTicks(nanoseconds: 2_000_000)),
+            preemptible: 1
+        )
+        let count = mach_msg_type_number_t(MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.size)
+        _ = withUnsafeMutablePointer(to: &policy) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                thread_policy_set(pthread_mach_thread_np(pthread_self()), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0, count)
+            }
+        }
     }
 }
