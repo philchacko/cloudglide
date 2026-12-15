@@ -56,6 +56,85 @@ public enum PointerTrajectoryTests {
         try testUShapedBridgeAndOverlappingDisplays()
         try testInvalidGeometryAndDisconnectedDisplaysReturnNil()
         try await testCancellationFriendlyPureComputationAndConcurrency()
+        try testGlideAlwaysEndsExactlyOnTarget()
+        try testGlideFallsBackToSingleJump()
+        try testGlideUnderStalledFramesNeverStopsShort()
+    }
+
+    // MARK: - Pointer glide schedule
+
+    private static let glideDisplays = [
+        Rect2D(x: 0, y: 0, width: 1512, height: 982),
+        Rect2D(x: 1512, y: -300, width: 2560, height: 1440),
+        Rect2D(x: -1920, y: 100, width: 1920, height: 1080)
+    ]
+
+    private static func testGlideAlwaysEndsExactlyOnTarget() throws {
+        var generator = SystemRandomNumberGenerator()
+        for _ in 0..<2_000 {
+            let from = glideDisplays.randomElement(using: &generator)!
+            let to = glideDisplays.randomElement(using: &generator)!
+            let start = Point2D(x: Double.random(in: from.minX..<from.maxX, using: &generator),
+                                y: Double.random(in: from.minY..<from.maxY, using: &generator))
+            let target = Point2D(x: Double.random(in: to.minX..<to.maxX, using: &generator),
+                                 y: Double.random(in: to.minY..<to.maxY, using: &generator))
+            let glide = PointerGlide(start: start, target: target, displays: glideDisplays, reduceMotion: false)
+            try checkEqual(glide.position(at: glide.duration), target, "Glide must finish on the exact target")
+            try checkEqual(glide.position(at: glide.duration + 5), target, "Late samples must stay on the target")
+            try check(glide.isFinished(at: glide.duration), "Glide must report finished at its duration")
+            if distance(start, target) > PointerGlide.jumpDistance {
+                try check(glide.animates, "Visible moves must animate: \(start) -> \(target)")
+                try check(glide.duration >= PointerGlide.minimumDuration && glide.duration <= PointerGlide.maximumDuration,
+                          "Duration \(glide.duration) outside the glide budget")
+                try checkEqual(glide.position(at: 0), start, "Glide must begin on the current pointer")
+                try check(!glide.isFinished(at: glide.duration - 0.001), "Glide must not finish early")
+            }
+        }
+    }
+
+    private static func testGlideFallsBackToSingleJump() throws {
+        let start = Point2D(x: 300, y: 300)
+        let far = Point2D(x: 900, y: 700)
+        let reduced = PointerGlide(start: start, target: far, displays: glideDisplays, reduceMotion: true)
+        try check(!reduced.animates, "Reduce Motion must not animate")
+        try checkEqual(reduced.position(at: 0), far, "Reduce Motion must jump straight to the target")
+
+        let near = PointerGlide(start: start, target: Point2D(x: 301.5, y: 300.5), displays: glideDisplays, reduceMotion: false)
+        try check(!near.animates, "Sub-threshold moves are a single event")
+
+        let outside = Point2D(x: 99_999, y: 99_999)
+        let unroutable = PointerGlide(start: start, target: outside, displays: glideDisplays, reduceMotion: false)
+        try checkEqual(unroutable.position(at: 0), outside, "Unroutable geometry still ends on the requested target")
+
+        try check(PointerGlide.hasArrived(Point2D(x: 100.6, y: 100.6), at: Point2D(x: 100, y: 100)), "Within tolerance counts as arrived")
+        try check(!PointerGlide.hasArrived(Point2D(x: 101.5, y: 100), at: Point2D(x: 100, y: 100)), "Outside tolerance is not arrived")
+        try check(!PointerGlide.hasArrived(Point2D(x: .nan, y: 100), at: Point2D(x: 100, y: 100)), "Invalid locations never count as arrived")
+    }
+
+    /// Replays the delivery loop with irregular frame gaps, including stalls longer than the
+    /// whole glide: every run must end on the target and progress must never move backwards.
+    private static func testGlideUnderStalledFramesNeverStopsShort() throws {
+        var generator = SystemRandomNumberGenerator()
+        for _ in 0..<500 {
+            let start = Point2D(x: Double.random(in: 10..<1500, using: &generator), y: Double.random(in: 10..<970, using: &generator))
+            let target = Point2D(x: Double.random(in: 10..<1500, using: &generator), y: Double.random(in: 10..<970, using: &generator))
+            let glide = PointerGlide(start: start, target: target, displays: glideDisplays, reduceMotion: false)
+            var elapsed = 0.0
+            var last = glide.position(at: 0)
+            var remaining = distance(last, target)
+            var frames = 0
+            while !glide.isFinished(at: elapsed) {
+                let stall = Double.random(in: 0..<1, using: &generator) < 0.1 ? Double.random(in: 0.03..<0.4, using: &generator) : 0
+                elapsed += 1.0 / 120.0 + stall
+                last = glide.position(at: elapsed)
+                let now = distance(last, target)
+                try check(now <= remaining + 1e-6 + 0.6 * PointerGlide.arrivalTolerance, "Glide moved away from the target")
+                remaining = min(remaining, now)
+                frames += 1
+                try check(frames < 10_000, "Glide never finished")
+            }
+            try checkEqual(last, target, "Final delivered sample must be the target")
+        }
     }
 
     // MARK: - 1. Endpoints and Boundary Elapsed Values

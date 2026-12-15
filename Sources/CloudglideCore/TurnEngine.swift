@@ -43,6 +43,16 @@ public protocol ScreenCaptureProvider: Sendable {
 public protocol DesktopToolExecutor: Sendable {
     func execute(action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> ActionOutcome
     func releaseAllHeldInputs() async
+    /// Moves the real pointer to where `action` will act and returns once it has arrived there.
+    /// Returns `false` when the executor does not move a pointer for this action; the engine then
+    /// falls back to a fixed dwell before revalidating the frame.
+    func preparePointer(for action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> Bool
+}
+
+extension DesktopToolExecutor {
+    public func preparePointer(for action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> Bool {
+        false
+    }
 }
 
 public protocol SpeechOutputSink: Sendable {
@@ -1032,7 +1042,10 @@ public actor TurnEngine {
 
                 // Allow the non-key overlay to arrive and revalidate frame after animation or approval.
                 if isCoordinateAction, !isConsecutiveCanvasStroke, action.primaryPoint != nil, screenPoint != nil {
-                    try? await Task.sleep(for: .milliseconds(215))
+                    let arrived = (try? await desktop.preparePointer(for: action, frame: frame, mapper: mapper)) ?? false
+                    if !arrived {
+                        try? await Task.sleep(for: .milliseconds(Self.preDispatchDwellMs))
+                    }
                 }
                 if isCancelled(epoch: epoch) {
                     cancelledTurns += 1
@@ -1230,6 +1243,8 @@ public actor TurnEngine {
     }
 
     private static let maxConsecutiveEmptySteps = 2
+    /// Dwell before revalidating a coordinate action when the executor does not glide the pointer.
+    private static let preDispatchDwellMs = 215
     private static let maxConsecutiveDuplicateSteps = 2
     private static let maxTotalDuplicateSteps = 2
     private static let maxConsecutiveRepeatableActions = 3
@@ -2135,7 +2150,12 @@ public actor TurnEngine {
                     )
                 }
                 if hasExplicitPoint {
-                    do { try await Task.sleep(for: .milliseconds(215)) } catch {
+                    do {
+                        let arrived = (try? await desktopExec.preparePointer(for: action, frame: frame, mapper: mapper)) ?? false
+                        if !arrived {
+                            try await Task.sleep(for: .milliseconds(Self.preDispatchDwellMs))
+                        }
+                    } catch {
                         return StreamedActionExecution(
                             index: index,
                             outcome: ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: "Cancelled", durationMs: 0, cancelled: true)

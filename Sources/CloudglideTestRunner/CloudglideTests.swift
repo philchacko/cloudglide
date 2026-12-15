@@ -83,6 +83,33 @@ actor FakeDesktopExecutor: DesktopToolExecutor {
     }
 }
 
+/// Records when the engine asks for the pointer glide relative to input dispatch.
+actor GlidingDesktopExecutor: DesktopToolExecutor {
+    private(set) var log: [String] = []
+    private(set) var executedAtMs: [Double] = []
+    private(set) var glideFinishedAtMs: [Double] = []
+    private let glideNs: UInt64
+
+    init(glideNs: UInt64) {
+        self.glideNs = glideNs
+    }
+
+    func preparePointer(for action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> Bool {
+        log.append("glide:\(action.kind.rawValue)")
+        try await Task.sleep(nanoseconds: glideNs)
+        glideFinishedAtMs.append(MonotonicClock.nowMs())
+        return true
+    }
+
+    func execute(action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> ActionOutcome {
+        log.append("execute:\(action.kind.rawValue)")
+        executedAtMs.append(MonotonicClock.nowMs())
+        return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "Executed \(action.kind.rawValue)", durationMs: 1)
+    }
+
+    func releaseAllHeldInputs() async {}
+}
+
 actor FakeSpeechSink: SpeechOutputSink {
     private(set) var spoken: [String] = []
     private(set) var stopCount: Int = 0
@@ -300,6 +327,8 @@ struct CloudglideTestRunner {
             ("Directed desktop requests", { try await DirectedDesktopTests.runAll() }),
             ("TurnEngine cross-app reliability & replanning", { try await TurnEngineReliabilityTests.runAll() }),
             ("Interruption during cursor movement", testCursorStop),
+            ("Input waits for the pointer glide and never dispatches mid-flight", testInputWaitsForPointerGlide),
+            ("Interruption during the pointer glide never presses", testCursorStopDuringGlide),
             ("Multi-display & Retina coordinate mapping", testMultiDisplayCoordinateMapping),
             ("SafetyPolicy & InputStateLedger release", testSafetyPolicyAndInputLedgerRelease),
             ("ConfirmationIntentClassifier zero-token bilingual approval & safety", testConfirmationIntentClassifier),
@@ -386,6 +415,38 @@ struct CloudglideTestRunner {
         await engine.notifyPhysicalUserInput()
         try expect(await turn.value.cancelled)
         try expect(await desktop.executedActions.isEmpty)
+    }
+
+    static func testInputWaitsForPointerGlide() async throws {
+        let desktop = GlidingDesktopExecutor(glideNs: 160_000_000)
+        let actions = [
+            DesktopAction(kind: .click, x: 120, y: 200),
+            DesktopAction(kind: .doubleClick, x: 400, y: 300),
+            DesktopAction(kind: .typeText, text: "hola")
+        ]
+        let provider = ScriptedModelProvider(decisions: [ModelDecision(spokenReply: "", actions: actions, done: true)])
+        let engine = TurnEngine(provider: provider, screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]), desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"))
+        let result = await engine.submitInstruction("Click twice and type")
+        try expect(!result.cancelled)
+        let log = await desktop.log
+        try expectEqual(log, ["glide:click", "execute:click", "glide:doubleClick", "execute:doubleClick", "execute:typeText"])
+        let glides = await desktop.glideFinishedAtMs
+        let executions = await desktop.executedAtMs
+        for (index, glideEnd) in glides.enumerated() {
+            try expect(executions[index] >= glideEnd, "Input must follow the completed glide")
+            try expect(executions[index] - glideEnd < 150, "A completed glide must not add the fixed fallback dwell")
+        }
+    }
+
+    static func testCursorStopDuringGlide() async throws {
+        let desktop = GlidingDesktopExecutor(glideNs: 400_000_000)
+        let provider = ScriptedModelProvider(decisions: [ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .click, x: 120, y: 200)], done: true)])
+        let engine = TurnEngine(provider: provider, screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]), desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"))
+        let turn = Task { await engine.submitInstruction("Click") }
+        try await Task.sleep(for: .milliseconds(90))
+        await engine.notifyPhysicalUserInput()
+        try expect(await turn.value.cancelled)
+        try expectEqual(await desktop.log, ["glide:click"])
     }
 
     static func testMultiDisplayCoordinateMapping() async throws {
