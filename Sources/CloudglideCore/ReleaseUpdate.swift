@@ -31,18 +31,40 @@ public struct ReleaseUpdate: Sendable {
         }
     }
 
-    // Unknown fields are ignored so that GitHub can extend its release metadata.
+    // Only `tag_name` is required. Unknown fields are ignored and a field or asset of an
+    // unexpected shape reads as absent, so a change to metadata this build does not use, or to
+    // an unrelated asset, cannot turn an ineligible release into an error.
     private struct Release: Decodable {
         struct Asset: Decodable {
-            let name: String
-            let browser_download_url: String
-            let size: Int
+            let name: String?
+            let browser_download_url: String?
+            let size: Int?
             let digest: String?
+
+            private enum CodingKeys: String, CodingKey { case name, browser_download_url, size, digest }
+
+            init(from decoder: any Decoder) throws {
+                let fields = try? decoder.container(keyedBy: CodingKeys.self)
+                name = try? fields?.decode(String.self, forKey: .name)
+                browser_download_url = try? fields?.decode(String.self, forKey: .browser_download_url)
+                size = try? fields?.decode(Int.self, forKey: .size)
+                digest = try? fields?.decode(String.self, forKey: .digest)
+            }
         }
         let tag_name: String
         let draft: Bool?
         let prerelease: Bool?
         let assets: [Asset]
+
+        private enum CodingKeys: String, CodingKey { case tag_name, draft, prerelease, assets }
+
+        init(from decoder: any Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            tag_name = try fields.decode(String.self, forKey: .tag_name)
+            draft = try? fields.decode(Bool.self, forKey: .draft)
+            prerelease = try? fields.decode(Bool.self, forKey: .prerelease)
+            assets = (try? fields.decode([Asset].self, forKey: .assets)) ?? []
+        }
     }
 
     /// Returns the update to offer, or nil when the feed has nothing newer that this build can install.
@@ -67,25 +89,42 @@ public struct ReleaseUpdate: Sendable {
         guard running < latest else { return nil }
         let name = "Cloudglide-\(version)-macos-arm64.dmg"
         let base = downloadBase + tag + "/"
-        func asset(_ filename: String, max: Int) -> Release.Asset? {
-            info.assets.first {
-                $0.name == filename && $0.browser_download_url == base + filename && (1...max).contains($0.size)
+        func asset(_ filename: String, max: Int) -> (url: URL, size: Int, digest: String?)? {
+            for candidate in info.assets {
+                guard candidate.name == filename, let link = candidate.browser_download_url, link == base + filename,
+                      let size = candidate.size, (1...max).contains(size), let url = URL(string: link) else { continue }
+                return (url, size, candidate.digest)
             }
+            return nil
         }
-        guard let image = asset(name, max: 256 * 1024 * 1024),
-              let url = URL(string: image.browser_download_url) else { throw Failure.missingAsset }
-        let checksum = asset(name + ".sha256", max: 4096).flatMap { URL(string: $0.browser_download_url) }
+        guard let image = asset(name, max: 256 * 1024 * 1024) else { throw Failure.missingAsset }
+        let checksum = asset(name + ".sha256", max: 4096)?.url
         let hash: String?
-        if let digest = image.digest, digest.hasPrefix("sha256:") {
-            hash = try parseDigest(String(digest.dropFirst(7)))
-        } else {
-            if let digest = image.digest {
-                log.info("Ignoring unsupported asset digest \(digest.prefix(while: { $0 != ":" }), privacy: .public); using the checksum file")
-            }
+        switch try digest(image.digest) {
+        case .sha256(let value):
+            hash = value
+        case .unsupported(let algorithm):
+            log.info("Ignoring unsupported asset digest \(algorithm, privacy: .public); using the checksum file")
+            fallthrough
+        case .absent:
             guard checksum != nil else { throw Failure.missingAsset }
             hash = nil
         }
-        return Self(version: version, imageURL: url, checksumURL: checksum, digest: hash, byteCount: image.size)
+        return Self(version: version, imageURL: image.url, checksumURL: checksum, digest: hash, byteCount: image.size)
+    }
+
+    private enum Digest { case absent, sha256(String), unsupported(String) }
+
+    /// Reads GitHub's `algorithm:value` asset digest. A SHA-256 value must be well formed, another
+    /// well-formed algorithm defers to the checksum file, and anything else is a verification failure.
+    private static func digest(_ text: String?) throws -> Digest {
+        guard let text else { return .absent }
+        let parts = text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty,
+              !parts[0].isEmpty, parts[0].utf8.allSatisfy({ (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2D })
+        else { throw Failure.verification }
+        if parts[0] == "sha256" { return .sha256(try parseDigest(String(parts[1]))) }
+        return .unsupported(String(parts[0]))
     }
 
     public static func parseDigest(_ text: String) throws -> String {

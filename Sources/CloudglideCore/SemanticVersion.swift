@@ -5,15 +5,17 @@ import Foundation
 /// Precedence follows section 11 of https://semver.org/spec/v2.0.0.html: build metadata is
 /// ignored, a pre-release ranks below its normal version, numeric identifiers compare
 /// numerically and rank below alphanumeric identifiers, and a longer identifier list wins
-/// when every preceding identifier is equal. Equality is precedence equality.
+/// when every preceding identifier is equal. Equality is precedence equality. Numeric pre-release
+/// identifiers have no size limit; MAJOR, MINOR and PATCH must fit in `Int`, as in earlier releases.
 public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
     public enum Identifier: Comparable, Sendable, CustomStringConvertible {
-        case numeric(Int)
+        /// Canonical decimal digits, compared by length and then digit by digit.
+        case numeric(String)
         case alphanumeric(String)
 
         public static func < (lhs: Self, rhs: Self) -> Bool {
             switch (lhs, rhs) {
-            case let (.numeric(a), .numeric(b)): a < b
+            case let (.numeric(a), .numeric(b)): a.utf8.count != b.utf8.count ? a.utf8.count < b.utf8.count : Array(a.utf8).lexicographicallyPrecedes(Array(b.utf8))
             case (.numeric, .alphanumeric): true
             case (.alphanumeric, .numeric): false
             case let (.alphanumeric(a), .alphanumeric(b)): Array(a.utf8).lexicographicallyPrecedes(Array(b.utf8))
@@ -22,8 +24,7 @@ public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
 
         public var description: String {
             switch self {
-            case .numeric(let value): String(value)
-            case .alphanumeric(let value): value
+            case .numeric(let value), .alphanumeric(let value): value
             }
         }
     }
@@ -53,8 +54,8 @@ public struct SemanticVersion: Comparable, Sendable, CustomStringConvertible {
             for identifier in identifiers {
                 guard Self.isIdentifier(identifier) else { return nil }
                 if identifier.utf8.allSatisfy(Self.isDigit) {
-                    guard let value = Self.number(identifier) else { return nil }
-                    prerelease.append(.numeric(value))
+                    guard identifier == "0" || identifier.first != "0" else { return nil }
+                    prerelease.append(.numeric(String(identifier)))
                 } else {
                     prerelease.append(.alphanumeric(String(identifier)))
                 }

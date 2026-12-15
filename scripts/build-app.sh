@@ -11,8 +11,12 @@ if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1
   echo "Error: CLOUDGLIDE_VERSION must be MAJOR.MINOR.PATCH with an optional SemVer pre-release, such as 0.7.0-rc.1." >&2
   exit 2
 fi
-if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-  echo "Error: CLOUDGLIDE_BUILD_NUMBER must be a positive integer." >&2
+if [[ "${VERSION%%-*}" =~ [0-9]{10} ]]; then
+  echo "Error: MAJOR, MINOR and PATCH must have at most nine digits so that installed copies can read them." >&2
+  exit 2
+fi
+if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]]; then
+  echo "Error: CLOUDGLIDE_BUILD_NUMBER must be a positive integer of at most nine digits." >&2
   exit 2
 fi
 DIST_DIR="$ROOT_DIR/dist"
@@ -100,6 +104,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>$VERSION</string>
   <key>CFBundleVersion</key>
   <string>$BUILD_NUMBER</string>
+  <key>CloudglideBuildConfiguration</key>
+  <string>$BUILD_CONFIG</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSApplicationCategoryType</key>
