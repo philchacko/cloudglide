@@ -25,7 +25,7 @@ jobs:
           package.targets.append(.executableTarget(name: "PointerProbe", dependencies: ["CloudglideCore", "CloudglideMacOS"], path: ".validation/probe", swiftSettings: [.define("NEW_PIPELINE")]))
           package.products.append(.executable(name: "pointer-probe", targets: ["PointerProbe"]))
           SWIFT
-          package_line='package.targets.append(.executableTarget(name: "CadenceExp", dependencies: ["CloudglideCore"], path: ".validation/exp")); package.products.append(.executable(name: "cadence-exp", targets: ["CadenceExp"]))'
+          package_line='package.targets.append(.executableTarget(name: "CadenceExp", dependencies: ["CloudglideCore"], path: ".validation/exp", swiftSettings: [.swiftLanguageMode(.v5)])); package.products.append(.executable(name: "cadence-exp", targets: ["CadenceExp"]))'
           echo "$package_line" >> Package.swift
           swift build -c release --product pointer-probe
           swift build -c release --product cadence-exp
