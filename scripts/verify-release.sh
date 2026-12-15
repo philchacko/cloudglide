@@ -2,9 +2,13 @@
 # Read-only distribution checks for the same artifact users will download.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-version="${1:?Expected a release version such as 0.6.0}"
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Expected a three-part version." >&2
+version="${1:?Expected a release version such as 0.6.0 or 0.7.0-rc.1}"
+if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$ ]]; then
+  echo "Expected MAJOR.MINOR.PATCH with an optional SemVer pre-release." >&2
+  exit 2
+fi
+if [[ "${version%%-*}" =~ [0-9]{10} ]]; then
+  echo "MAJOR, MINOR and PATCH must have at most nine digits." >&2
   exit 2
 fi
 cd "$root/dist"
@@ -32,6 +36,10 @@ test ! -L "$app"
 test "$(readlink "$mountpoint/Applications")" = "/Applications"
 test -s "$app/Contents/Resources/Cloudglide.icns"
 test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+if [[ "$(plutil -extract CloudglideBuildConfiguration raw "$app/Contents/Info.plist" 2>/dev/null)" != "release" ]]; then
+  echo "The disk image does not contain a release build." >&2
+  exit 1
+fi
 codesign --verify --deep --strict -R="$identity and identifier \"dev.cloudglide.desktop\"" "$app"
 lipo -verify_arch arm64 "$app/Contents/MacOS/Cloudglide"
 for item in "$name" "$app" "$app/Contents/Frameworks/CTranscribe.framework"; do

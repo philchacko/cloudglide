@@ -23,6 +23,10 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
+if [[ "$(plutil -extract CloudglideBuildConfiguration raw "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null)" != "release" ]]; then
+  echo "Error: $APP_BUNDLE is not a release build. Run ./scripts/build-app.sh release first." >&2
+  exit 1
+fi
 if [[ "$(plutil -extract CFBundleShortVersionString raw "$APP_BUNDLE/Contents/Info.plist")" != "$VERSION" ]]; then
   echo "Release version does not match the built application." >&2
   exit 1
