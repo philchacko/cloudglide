@@ -88,6 +88,7 @@ actor GlidingDesktopExecutor: DesktopToolExecutor {
     private(set) var log: [String] = []
     private(set) var executedAtMs: [Double] = []
     private(set) var glideFinishedAtMs: [Double] = []
+    private(set) var glideStarted = false
     private let glideNs: UInt64
 
     init(glideNs: UInt64) {
@@ -100,7 +101,13 @@ actor GlidingDesktopExecutor: DesktopToolExecutor {
             glideFinishedAtMs.append(MonotonicClock.nowMs())
             return false
         }
-        try await Task.sleep(nanoseconds: glideNs)
+        glideStarted = true
+        do {
+            try await Task.sleep(nanoseconds: glideNs)
+        } catch {
+            log.append("glide-cancelled")
+            throw error
+        }
         glideFinishedAtMs.append(MonotonicClock.nowMs())
         return true
     }
@@ -241,6 +248,7 @@ actor ControllableDesktopExecutor: DesktopToolExecutor {
     enum Behavior: Sendable {
         case succeed
         case returnFailure(String)
+        case returnReplannableFailure(String)
         case throwError(String)
     }
 
@@ -262,6 +270,8 @@ actor ControllableDesktopExecutor: DesktopToolExecutor {
             return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "Executed \(action.kind.rawValue)", durationMs: 2.0)
         case .returnFailure(let detail):
             return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: detail, durationMs: 2.0)
+        case .returnReplannableFailure(let detail):
+            return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: false, detail: detail, durationMs: 2.0, safeToReplan: true)
         case .throwError(let message):
             throw ScriptedTestError.actionFailed(message)
         }
@@ -328,12 +338,15 @@ struct CloudglideTestRunner {
             ("Installed app names, localization and ambiguity", { try await InstalledApplicationIndexTests.runAll() }),
             ("YouTube intents & BrowserLauncher", { try await BrowserLauncherTests.runAll() }),
             ("Pointer trajectory across displays", { try await PointerTrajectoryTests.runAll() }),
+            ("Drag gesture timing, file drops and drag prompt", { try await DragAndDropTests.runAll() }),
             ("Generic window controls", { try await WindowRequestTests.runAll() }),
             ("Directed desktop requests", { try await DirectedDesktopTests.runAll() }),
             ("TurnEngine cross-app reliability & replanning", { try await TurnEngineReliabilityTests.runAll() }),
             ("Interruption during cursor movement", testCursorStop),
             ("Input waits for the pointer glide and never dispatches mid-flight", testInputWaitsForPointerGlide),
             ("Interruption during the pointer glide never presses", testCursorStopDuringGlide),
+            ("A streamed click runs once even when the UI is slow to show it", testStreamedClickRunsOnce),
+            ("Interrupting a streamed click mid-glide stops it before any press", testStreamedGlideStopsOnInterrupt),
             ("Multi-display & Retina coordinate mapping", testMultiDisplayCoordinateMapping),
             ("SafetyPolicy & InputStateLedger release", testSafetyPolicyAndInputLedgerRelease),
             ("ConfirmationIntentClassifier zero-token bilingual approval & safety", testConfirmationIntentClassifier),
@@ -446,14 +459,77 @@ struct CloudglideTestRunner {
     }
 
     static func testCursorStopDuringGlide() async throws {
-        let desktop = GlidingDesktopExecutor(glideNs: 400_000_000)
+        let desktop = GlidingDesktopExecutor(glideNs: 2_000_000_000)
         let provider = ScriptedModelProvider(decisions: [ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .click, x: 120, y: 200)], done: true)])
         let engine = TurnEngine(provider: provider, screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]), desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"))
         let turn = Task { await engine.submitInstruction("Click") }
-        try await Task.sleep(for: .milliseconds(90))
+        try await waitUntil { await desktop.glideStarted }
         await engine.notifyPhysicalUserInput()
         try expect(await turn.value.cancelled)
-        try expectEqual(await desktop.log, ["prepare:click"])
+        try expectEqual(await desktop.log, ["prepare:click", "glide-cancelled"])
+    }
+
+    /// Streams one click chunk from a detached task, as the subscription providers do, and
+    /// returns the final decision before the UI has finished presenting the streamed action.
+    private final class FireAndForgetClickProvider: ModelProvider, @unchecked Sendable {
+        let holdDecisionMs: Int
+        init(holdDecisionMs: Int) { self.holdDecisionMs = holdDecisionMs }
+        var capabilities: ProviderCapabilities {
+            ProviderCapabilities(
+                providerID: "fire-and-forget-double", displayName: "Fire and forget double", authMode: .subscriptionCLI,
+                streamingAudioInput: false, streamingAudioOutput: false, streamingVideoInput: false,
+                supportsImages: true, supportsTools: true, supportsStructuredOutput: true, supportsCancellation: true,
+                recommendedPipeline: .hybridProgressiveCascaded, defaultModel: "double", availableModels: ["double"], notes: "Test double"
+            )
+        }
+        func healthCheck() async -> ProviderHealth {
+            ProviderHealth(providerID: "fire-and-forget-double", available: true, reason: "OK", capabilities: capabilities)
+        }
+        func decide(context: TurnContext) async throws -> ModelDecision {
+            try await decideStreaming(context: context, onChunk: { _ in })
+        }
+        func decideStreaming(context: TurnContext, onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void) async throws -> ModelDecision {
+            let action = DesktopAction(id: "streamed-click", kind: .click, x: 120, y: 200, reason: "Click once")
+            Task { await onChunk(.action(action, index: 0)) }
+            try await Task.sleep(for: .milliseconds(holdDecisionMs))
+            return ModelDecision(spokenReply: "", actions: [action], needsVerification: false, done: true)
+        }
+    }
+
+    private struct SlowActionStartListener: TurnEventListener {
+        func onEvent(_ event: TurnEvent) async {
+            if case .actionStarted = event { try? await Task.sleep(for: .milliseconds(120)) }
+        }
+    }
+
+    static func testStreamedClickRunsOnce() async throws {
+        let desktop = GlidingDesktopExecutor(glideNs: 20_000_000)
+        let engine = TurnEngine(provider: FireAndForgetClickProvider(holdDecisionMs: 5), screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+                                desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"), config: TurnEngineConfig(verificationSettleMs: 0))
+        _ = await engine.addListener(SlowActionStartListener())
+        _ = await engine.submitInstruction("Click once")
+        let executions = await desktop.log.filter { $0.hasPrefix("execute:") }
+        try expectEqual(executions, ["execute:click"], "The streamed click must run exactly once")
+    }
+
+    static func testStreamedGlideStopsOnInterrupt() async throws {
+        let desktop = GlidingDesktopExecutor(glideNs: 2_000_000_000)
+        let engine = TurnEngine(provider: FireAndForgetClickProvider(holdDecisionMs: 3_000), screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+                                desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"), config: TurnEngineConfig(verificationSettleMs: 0))
+        let turn = Task { await engine.submitInstruction("Click once") }
+        try await waitUntil { await desktop.glideStarted }
+        _ = await engine.interrupt(reason: "Stop")
+        try await waitUntil { await desktop.log.contains("glide-cancelled") }
+        try expect(await turn.value.cancelled)
+        try expect(!(await desktop.log.contains("execute:click")), "No press may follow an interrupted glide")
+    }
+
+    private static func waitUntil(timeoutMs: Int = 3_000, _ condition: () async -> Bool) async throws {
+        let deadline = MonotonicClock.nowMs() + Double(timeoutMs)
+        while !(await condition()) {
+            guard MonotonicClock.nowMs() < deadline else { throw TestFailure(message: "Timed out waiting for the condition") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     static func testMultiDisplayCoordinateMapping() async throws {
