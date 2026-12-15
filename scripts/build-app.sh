@@ -4,6 +4,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Cloudglide"
 BUILD_CONFIG="${1:-release}"
+# The committed release version. Override both values to build a release candidate from a clean checkout.
+VERSION="${CLOUDGLIDE_VERSION:-0.6.0}"
+BUILD_NUMBER="${CLOUDGLIDE_BUILD_NUMBER:-6}"
+if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$ ]]; then
+  echo "Error: CLOUDGLIDE_VERSION must be MAJOR.MINOR.PATCH with an optional SemVer pre-release, such as 0.7.0-rc.1." >&2
+  exit 2
+fi
+if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: CLOUDGLIDE_BUILD_NUMBER must be a positive integer." >&2
+  exit 2
+fi
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 
@@ -64,7 +75,7 @@ if [[ -f "$ROOT_DIR/assets/icon.svg" ]]; then
   bash scripts/icon.sh "$APP_BUNDLE/Contents/Resources/Cloudglide.icns"
 fi
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -86,9 +97,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.6.0</string>
+  <string>$VERSION</string>
   <key>CFBundleVersion</key>
-  <string>6</string>
+  <string>$BUILD_NUMBER</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSApplicationCategoryType</key>

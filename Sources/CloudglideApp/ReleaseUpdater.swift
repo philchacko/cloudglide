@@ -77,9 +77,15 @@ final class ReleaseUpdater: NSObject {
                 manual = false
             }
             do {
-                let data = try await ReleaseDownload.fetch(ReleaseUpdate.latestURL, limit: 2_000_000)
-                guard let update = try ReleaseUpdate.available(in: data, current: version) else {
-                    if manual { await alert("You’re up to date", "Cloudglide \(version) is the latest stable release.") }
+                let data = try await ReleaseDownload.fetch(ReleaseDownload.feedURL, limit: 2_000_000)
+                guard let update = try ReleaseUpdate.available(in: data, current: version,
+                                                               downloadBase: ReleaseDownload.downloadBase) else {
+                    if manual {
+                        let detail = SemanticVersion(version)?.isPrerelease == true
+                            ? "Cloudglide \(version) is a test build. No newer stable release is available yet."
+                            : "Cloudglide \(version) is the latest stable release."
+                        await alert("You’re up to date", detail)
+                    }
                     return
                 }
                 let reminder = "updateLater.\(update.version)"
@@ -193,12 +199,31 @@ private final class ReleaseDownload: NSObject, URLSessionTaskDelegate {
     private static let appID = "dev.cloudglide.desktop"
     private static let hosts = ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
 
+#if DEBUG
+    // Debug builds only: rehearse the complete update path against a feed served from this Mac,
+    // for example CLOUDGLIDE_DEBUG_UPDATE_FEED=http://127.0.0.1:8765/latest.json. Release builds
+    // compile none of this and always use GitHub over HTTPS.
+    private static let debugFeed: URL? = ProcessInfo.processInfo.environment["CLOUDGLIDE_DEBUG_UPDATE_FEED"]
+        .flatMap(URL.init(string:))
+        .flatMap { $0.scheme == "http" && $0.host == "127.0.0.1" && $0.port != nil ? $0 : nil }
+    static let feedURL = debugFeed ?? ReleaseUpdate.latestURL
+    static let downloadBase = debugFeed.map { $0.deletingLastPathComponent().absoluteString } ?? ReleaseUpdate.downloadBase
+#else
+    static let feedURL = ReleaseUpdate.latestURL
+    static let downloadBase = ReleaseUpdate.downloadBase
+#endif
+
     enum Result: Sendable {
         case staged(URL, URL)
         case manual(URL)
     }
 
     private static func trusted(_ url: URL?) -> Bool {
+#if DEBUG
+        if let feed = debugFeed, let url, url.scheme == feed.scheme, url.host == feed.host, url.port == feed.port {
+            return true
+        }
+#endif
         guard let url, url.scheme == "https", url.user == nil, url.password == nil,
               url.port == nil || url.port == 443, let host = url.host else { return false }
         return hosts.contains(host)

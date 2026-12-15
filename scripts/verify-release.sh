@@ -2,9 +2,9 @@
 # Read-only distribution checks for the same artifact users will download.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-version="${1:?Expected a release version such as 0.6.0}"
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Expected a three-part version." >&2
+version="${1:?Expected a release version such as 0.6.0 or 0.7.0-rc.1}"
+if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$ ]]; then
+  echo "Expected MAJOR.MINOR.PATCH with an optional SemVer pre-release." >&2
   exit 2
 fi
 cd "$root/dist"
