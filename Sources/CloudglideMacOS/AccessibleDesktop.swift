@@ -20,13 +20,6 @@ public enum AccessibleDesktopError: Error, LocalizedError, Sendable {
 /// Returns `nil` only before emitting input when an instruction is not direct, ambiguous, risky, or not matched.
 /// Once a desktop input has been emitted, unverifiable outcomes throw `AccessibleDesktopError` instead of returning `nil`.
 public enum AccessibleDesktop {
-    private static let fallbackDwellBeforeClickMs: UInt64 = 215
-    private static let samePointDistanceThresholdPt: Double = 2.0
-    private static let arrivalDistanceTolerancePt: Double = 2.0
-    private static let minSchedulingSlackMs: UInt64 = 24
-    private static let schedulingMarginMs: UInt64 = 8
-    private static let arrivalSettlePollMinMs: UInt64 = 8
-    private static let arrivalSettlePollMaxMs: UInt64 = 16
     private static let preSnapshotRecheckThresholdMs: Double = 35.0
 
     @MainActor
@@ -239,18 +232,21 @@ public enum AccessibleDesktop {
         }
 
         let actionLabel = shouldClick ? "Clicking \(match.displayName)" : "Moving cursor to \(match.displayName)"
-        let arrivalPlan = planPointerArrivalWait(target: match.targetPoint, fallbackDisplays: displays)
-        let activeDisplays = arrivalPlan.displays
+        let liveDisplays = ScreenCaptureService.enumerateDisplays()
+        let activeDisplays = liveDisplays.isEmpty ? displays : liveDisplays
         onMove(match.targetPoint, actionLabel)
-        let moveDispatchedAtMs = MonotonicClock.nowMs()
 
-        // Wait adaptively for the pointer trajectory to finish visibly before acting.
-        let focusMaintained = try await waitForPointerArrival(
-            plan: arrivalPlan,
-            dispatchedAtMs: moveDispatchedAtMs,
-            expectedApp: app
-        )
-        guard focusMaintained else {
+        // The input controller moves the real pointer and returns only once it is on the target,
+        // so revalidation below always sees the screen as it is with the pointer in place.
+        do {
+            try await input.glidePointer(to: match.targetPoint)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+        try Task.checkCancellation()
+        guard captureFrontmostApp()?.pid == app.pid else {
             return nil
         }
 
@@ -264,6 +260,29 @@ public enum AccessibleDesktop {
             forClick: shouldClick
         ) else {
             return nil
+        }
+
+        // The control moved while the pointer travelled: follow it, then revalidate with the
+        // pointer on the new point so the last hit-test always sees the final position.
+        if !PointerGlide.hasArrived(fresh.point, at: match.targetPoint) {
+            do {
+                try await input.glidePointer(to: fresh.point)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return nil
+            }
+            guard let settled = try await revalidateAndAssessTarget(
+                match: match,
+                userText: userText,
+                app: app,
+                safety: safety,
+                displays: activeDisplays,
+                forClick: shouldClick
+            ), PointerGlide.hasArrived(settled.point, at: fresh.point) else {
+                return nil
+            }
+            fresh = settled
         }
 
         if !shouldClick {
@@ -364,6 +383,10 @@ public enum AccessibleDesktop {
             outcome = try await input.execute(action: clickAction, frame: ctx.frame, mapper: ctx.mapper)
         } catch is CancellationError {
             throw CancellationError()
+        } catch InputControlError.pointerDidNotArrive {
+            throw AccessibleDesktopError.uncertainOutcome(
+                "Did not click \"\(match.displayName)\": the pointer could not reach it."
+            )
         } catch {
             throw clickUncertain
         }
@@ -1004,189 +1027,6 @@ public enum AccessibleDesktop {
     }
 
     // MARK: - Helpers
-
-    private enum PointerArrivalWaitMode: Sendable {
-        case immediate
-        case adaptive(
-            start: Point2D,
-            target: Point2D,
-            initialWaitMs: UInt64,
-            maxWaitMs: UInt64,
-            pollIntervalMs: UInt64
-        )
-        case fallback(waitMs: UInt64)
-    }
-
-    private struct PointerArrivalPlan: Sendable {
-        let mode: PointerArrivalWaitMode
-        let displays: [DisplayDescriptor]
-    }
-
-    @MainActor
-    private static func planPointerArrivalWait(
-        target: Point2D,
-        fallbackDisplays: [DisplayDescriptor]
-    ) -> PointerArrivalPlan {
-        let activeDisplays = ScreenCaptureService.enumerateDisplays()
-        let effectiveDisplays = activeDisplays.isEmpty ? fallbackDisplays : activeDisplays
-
-        guard target.x.isFinite, target.y.isFinite else {
-            return PointerArrivalPlan(mode: .fallback(waitMs: fallbackDwellBeforeClickMs), displays: effectiveDisplays)
-        }
-
-        // Match OverlayWindows.guidePointer: active display geometry must contain target in half-open bounds.
-        guard !activeDisplays.isEmpty,
-              let targetDisplay = activeDisplays.first(where: {
-                  target.x >= $0.cgBounds.minX && target.x < $0.cgBounds.maxX &&
-                  target.y >= $0.cgBounds.minY && target.y < $0.cgBounds.maxY
-              }) else {
-            return PointerArrivalPlan(mode: .fallback(waitMs: fallbackDwellBeforeClickMs), displays: effectiveDisplays)
-        }
-
-        // Match OverlayWindows.guide: Reduce Motion disables pointer glide animation completely.
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            return PointerArrivalPlan(mode: .immediate, displays: activeDisplays)
-        }
-
-        // Match OverlayWindows.guide: read current cursor location before invoking onMove.
-        guard let rawCursor = CGEvent(source: nil)?.location,
-              rawCursor.x.isFinite, rawCursor.y.isFinite else {
-            return PointerArrivalPlan(mode: .fallback(waitMs: fallbackDwellBeforeClickMs), displays: activeDisplays)
-        }
-        let start = Point2D(x: Double(rawCursor.x), y: Double(rawCursor.y))
-
-        // Match OverlayWindows.guide: repeated same-point input (distance <= 2pt) skips trajectory animation.
-        let distance = hypot(target.x - start.x, target.y - start.y)
-        guard distance.isFinite else {
-            return PointerArrivalPlan(mode: .fallback(waitMs: fallbackDwellBeforeClickMs), displays: activeDisplays)
-        }
-        if distance <= samePointDistanceThresholdPt {
-            return PointerArrivalPlan(mode: .immediate, displays: activeDisplays)
-        }
-
-        // Use the exact same PointerTrajectory and active display rects as OverlayWindows.guide.
-        let displayRects = activeDisplays.map(\.cgBounds)
-        guard let trajectory = PointerTrajectory(start: start, target: target, displays: displayRects),
-              trajectory.duration.isFinite,
-              trajectory.duration >= 0.0 else {
-            return PointerArrivalPlan(mode: .fallback(waitMs: fallbackDwellBeforeClickMs), displays: activeDisplays)
-        }
-        if trajectory.duration <= 0.0 {
-            return PointerArrivalPlan(mode: .immediate, displays: activeDisplays)
-        }
-
-        var framePeriodMs = displayFramePeriodMs(for: targetDisplay.displayID)
-        if let startDisplay = activeDisplays.first(where: {
-            start.x >= $0.cgBounds.minX && start.x < $0.cgBounds.maxX &&
-            start.y >= $0.cgBounds.minY && start.y < $0.cgBounds.maxY
-        }), startDisplay.displayID != targetDisplay.displayID {
-            framePeriodMs = max(framePeriodMs, displayFramePeriodMs(for: startDisplay.displayID))
-        }
-
-        let durationMs = UInt64(ceil(trajectory.duration * 1000.0))
-        let initialSlackMs = max(minSchedulingSlackMs, UInt64(ceil(framePeriodMs)) + schedulingMarginMs)
-        let initialWaitMs = min(fallbackDwellBeforeClickMs, durationMs + initialSlackMs)
-        let maxSlackMs = max(initialSlackMs + arrivalSettlePollMaxMs, UInt64(ceil(framePeriodMs * 2.5)) + schedulingMarginMs)
-        let maxWaitMs = min(fallbackDwellBeforeClickMs, durationMs + maxSlackMs)
-        let pollIntervalMs = min(max(UInt64(ceil(framePeriodMs * 0.75)), arrivalSettlePollMinMs), arrivalSettlePollMaxMs)
-
-        return PointerArrivalPlan(
-            mode: .adaptive(
-                start: start,
-                target: target,
-                initialWaitMs: initialWaitMs,
-                maxWaitMs: maxWaitMs,
-                pollIntervalMs: pollIntervalMs
-            ),
-            displays: activeDisplays
-        )
-    }
-
-    @MainActor
-    private static func displayFramePeriodMs(for displayID: CGDirectDisplayID) -> Double {
-        var refreshHz = 0.0
-        if let screen = NSScreen.screens.first(where: { screen in
-            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
-        }) {
-            let maxFPS = screen.maximumFramesPerSecond
-            if maxFPS > 0 {
-                refreshHz = Double(maxFPS)
-            }
-        }
-        if refreshHz <= 0.0, let mode = CGDisplayCopyDisplayMode(displayID), mode.refreshRate > 0.0 {
-            refreshHz = mode.refreshRate
-        }
-        guard refreshHz.isFinite, refreshHz > 0.0 else {
-            return 1000.0 / 60.0
-        }
-        let clampedHz = min(max(refreshHz, 24.0), 120.0)
-        return 1000.0 / clampedHz
-    }
-
-    @MainActor
-    private static func waitForPointerArrival(
-        plan: PointerArrivalPlan,
-        dispatchedAtMs: Double,
-        expectedApp: FocusedAppInfo
-    ) async throws -> Bool {
-        try Task.checkCancellation()
-
-        switch plan.mode {
-        case .immediate:
-            return captureFrontmostApp()?.pid == expectedApp.pid
-
-        case .fallback(let waitMs):
-            if waitMs > 0 {
-                try await Task.sleep(for: .milliseconds(waitMs))
-                try Task.checkCancellation()
-            }
-            return captureFrontmostApp()?.pid == expectedApp.pid
-
-        case .adaptive(let start, let target, let initialWaitMs, let maxWaitMs, let pollIntervalMs):
-            if initialWaitMs > 0 {
-                try await Task.sleep(for: .milliseconds(initialWaitMs))
-                try Task.checkCancellation()
-            }
-            guard captureFrontmostApp()?.pid == expectedApp.pid else {
-                return false
-            }
-
-            // Confirm visible cursor arrival; if a display frame was delayed mid-flight,
-            // wait in short cancellable slices up to the bounded conservative cap.
-            while true {
-                try Task.checkCancellation()
-                guard captureFrontmostApp()?.pid == expectedApp.pid else {
-                    return false
-                }
-                if NSEvent.pressedMouseButtons != 0 {
-                    break
-                }
-                let elapsedMs = MonotonicClock.nowMs() - dispatchedAtMs
-                if !elapsedMs.isFinite || elapsedMs >= Double(maxWaitMs) {
-                    break
-                }
-                guard let rawCursor = CGEvent(source: nil)?.location,
-                      rawCursor.x.isFinite, rawCursor.y.isFinite else {
-                    break
-                }
-                let distToTarget = hypot(Double(rawCursor.x) - target.x, Double(rawCursor.y) - target.y)
-                if !distToTarget.isFinite || distToTarget <= arrivalDistanceTolerancePt {
-                    break
-                }
-                let distFromStart = hypot(Double(rawCursor.x) - start.x, Double(rawCursor.y) - start.y)
-                if !distFromStart.isFinite || distFromStart <= samePointDistanceThresholdPt {
-                    break
-                }
-
-                let remainingMs = UInt64(max(1.0, ceil(Double(maxWaitMs) - elapsedMs)))
-                let sliceMs = min(pollIntervalMs, remainingMs)
-                try await Task.sleep(for: .milliseconds(sliceMs))
-            }
-
-            try Task.checkCancellation()
-            return captureFrontmostApp()?.pid == expectedApp.pid
-        }
-    }
 
     @MainActor
     private static func revalidateAndAssessTarget(

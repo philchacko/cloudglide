@@ -5,9 +5,16 @@ import ApplicationServices
 import CloudglideCore
 
 public enum InputControlError: Error, LocalizedError, Sendable {
+    private static func describe(_ value: Double) -> String {
+        value.isFinite ? String(format: "%.0f", value) : "invalid"
+    }
+
     case accessibilityDenied
     case invalidParameters(String)
     case appLaunchFailed(String)
+    case pointerDidNotArrive(x: Double, y: Double)
+    case pointerLeftTarget(x: Double, y: Double, completedPresses: Int)
+    case eventUnavailable(String)
 
     public var errorDescription: String? {
         switch self {
@@ -17,6 +24,12 @@ public enum InputControlError: Error, LocalizedError, Sendable {
             return "Invalid action parameters: \(msg)"
         case .appLaunchFailed(let app):
             return "Could not open or focus application: \(app)"
+        case .pointerDidNotArrive(let x, let y):
+            return "The pointer did not reach (\(Self.describe(x)), \(Self.describe(y))), so nothing was pressed."
+        case .pointerLeftTarget(let x, let y, let completedPresses):
+            return "The pointer left (\(Self.describe(x)), \(Self.describe(y))) after \(completedPresses) of the presses, so the rest were not sent."
+        case .eventUnavailable(let kind):
+            return "Could not create the \(kind) event, so it was not sent."
         }
     }
 }
@@ -29,6 +42,8 @@ public actor MacOSInputController: DesktopToolExecutor {
     public static let syntheticEventMarker: Int64 = 0x43474C44
 
     private let ledger = InputStateLedger()
+    /// Where `preparePointer` left the pointer, and for which action.
+    private var preparedTarget: (actionID: String, point: CGPoint)?
     private let eventSource: CGEventSource?
     /// The drag source of a file drop in progress. An interrupted drop is cancelled with Escape
     /// before the button is released, so the release cannot complete it.
@@ -103,6 +118,43 @@ public actor MacOSInputController: DesktopToolExecutor {
         await releaseAllHeldInputs(at: nil)
     }
 
+    /// Glides the real pointer to the anchor of a pointer action and returns once it is there,
+    /// so callers can revalidate the target after the motion and before input is dispatched.
+    /// Returns `false` when the action does not lead with a pointer move.
+    public func preparePointer(for action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> Bool {
+        preparedTarget = nil
+        guard Self.leadsWithPointerMove(action), AXIsProcessTrusted() else { return false }
+        let anchor = action.primaryPoint
+        let point = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
+        try await glidePointer(to: point)
+        preparedTarget = (action.id, point)
+        return true
+    }
+
+    /// Glides the real pointer to a point in CoreGraphics global coordinates and confirms arrival.
+    public func glidePointer(to point: Point2D) async throws {
+        guard AXIsProcessTrusted() else { throw InputControlError.accessibilityDenied }
+        guard point.x.isFinite, point.y.isFinite else {
+            throw InputControlError.invalidParameters("Pointer target must be finite")
+        }
+        try await glidePointer(to: CGPoint(x: point.x, y: point.y))
+    }
+
+    /// Actions whose anchor (`primaryPoint`, the same point execution resolves) is where the
+    /// pointer travels before anything is pressed. Drags need an explicit source; multi-point
+    /// drags and file drops position the pointer themselves and are excluded.
+    public static func leadsWithPointerMove(_ action: DesktopAction) -> Bool {
+        switch action.kind {
+        case .click, .doubleClick, .rightClick, .move:
+            return action.primaryPoint != nil
+        case .drag:
+            return action.x != nil && action.y != nil && !action.isFileDrop
+                && (action.points?.count ?? 0) < 3 && (action.strokes?.isEmpty ?? true)
+        default:
+            return false
+        }
+    }
+
     private func releaseAllHeldInputs(at position: CGPoint?) async {
         let plan = await ledger.drainReleasePlan()
         guard !plan.isEmpty else { return }
@@ -152,25 +204,25 @@ public actor MacOSInputController: DesktopToolExecutor {
         case .move:
             let anchor = action.primaryPoint
             let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
-            postMouse(type: .mouseMoved, at: pt, button: .left)
+            try await bringPointer(to: pt, for: action.id)
             return ActionOutcome(actionID: action.id, kind: .move, succeeded: true, detail: "Moved pointer to (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .click:
             let anchor = action.primaryPoint
             let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
-            try await performClick(at: pt, button: .left, clicks: 1)
+            try await performClick(at: pt, button: .left, clicks: 1, actionID: action.id)
             return ActionOutcome(actionID: action.id, kind: .click, succeeded: true, detail: "Clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .doubleClick:
             let anchor = action.primaryPoint
             let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
-            try await performClick(at: pt, button: .left, clicks: 2)
+            try await performClick(at: pt, button: .left, clicks: 2, actionID: action.id)
             return ActionOutcome(actionID: action.id, kind: .doubleClick, succeeded: true, detail: "Double-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .rightClick:
             let anchor = action.primaryPoint
             let pt = try resolvePoint(x: anchor?.x, y: anchor?.y, frame: frame, mapper: mapper)
-            try await performClick(at: pt, button: .right, clicks: 1)
+            try await performClick(at: pt, button: .right, clicks: 1, actionID: action.id)
             return ActionOutcome(actionID: action.id, kind: .rightClick, succeeded: true, detail: "Right-clicked (\(Int(pt.x)), \(Int(pt.y)))", durationMs: MonotonicClock.nowMs() - t0)
 
         case .drag:
@@ -184,12 +236,20 @@ public actor MacOSInputController: DesktopToolExecutor {
             }
             let start = try resolvePoint(x: action.x, y: action.y, frame: frame, mapper: mapper)
             let end = try resolvePoint(x: action.toX, y: action.toY, frame: frame, mapper: mapper)
-            let steps = DragGesturePlanner.plan(
+            var steps = DragGesturePlanner.plan(
                 from: Point2D(x: start.x, y: start.y),
                 to: Point2D(x: end.x, y: end.y),
                 bounds: frame.display.cgBounds
             )
             let dragPasteboardBefore = await MainActor.run { NSPasteboard(name: .drag).changeCount }
+            try await bringPointer(to: start, for: action.id)
+            // The glide already brought the pointer to the source. Re-posting the approach move
+            // would silently undo a takeover; keep only its settle before the press, which
+            // confirms the pointer is still there.
+            if let approach = steps.first, approach.event == .move, approach.phase == .approach {
+                steps.removeFirst()
+                try await Task.sleep(nanoseconds: UInt64(approach.pauseAfterMs * 1_000_000))
+            }
             try await performDragGesture(steps)
             let startedSession = await MainActor.run { NSPasteboard(name: .drag).changeCount } != dragPasteboardBefore
             let sessionNote = startedSession ? "; a drag-and-drop session started" : ""
@@ -297,7 +357,7 @@ public actor MacOSInputController: DesktopToolExecutor {
             try Task.checkCancellation()
             postMouse(type: .mouseMoved, at: startCG, button: .left)
             try await Task.sleep(nanoseconds: 24_000_000)
-            try Task.checkCancellation()
+            try await confirmPointer(at: startCG, repostIfMissing: true)
 
             await ledger.markMouseDown("left")
             if Task.isCancelled {
@@ -370,6 +430,7 @@ public actor MacOSInputController: DesktopToolExecutor {
                 case .move:
                     postPointer(type: .mouseMoved, at: point, previous: lastPoint)
                 case .down:
+                    try await confirmPointer(at: point, repostIfMissing: false)
                     await ledger.markMouseDown("left")
                     if Task.isCancelled || (fileDropInProgress && fileDropAbortRequested) {
                         await ledger.markMouseUp("left")
@@ -667,23 +728,30 @@ public actor MacOSInputController: DesktopToolExecutor {
         return CGPoint(x: mapped.x, y: mapped.y)
     }
 
-    private func performClick(at point: CGPoint, button: CGMouseButton, clicks: Int) async throws {
+    private func performClick(at point: CGPoint, button: CGMouseButton, clicks: Int, actionID: String) async throws {
         let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
         let btnName = button == .right ? "right" : "left"
 
-        try Task.checkCancellation()
-        postMouse(type: .mouseMoved, at: point, button: button)
+        try await bringPointer(to: point, for: actionID)
         try await Task.sleep(nanoseconds: 22_000_000)
 
         for c in 1...clicks {
             try Task.checkCancellation()
+            do {
+                try await confirmPointer(at: point, repostIfMissing: false)
+            } catch InputControlError.pointerDidNotArrive(let x, let y) where c > 1 {
+                throw InputControlError.pointerLeftTarget(x: x, y: y, completedPresses: c - 1)
+            }
             await ledger.markMouseDown(btnName)
             if Task.isCancelled {
                 await ledger.markMouseUp(btnName)
                 throw CancellationError()
             }
-            postMouse(type: downType, at: point, button: button, clickCount: c)
+            guard postMouse(type: downType, at: point, button: button, clickCount: c) else {
+                await ledger.markMouseUp(btnName)
+                throw InputControlError.eventUnavailable("\(btnName) mouse-down")
+            }
             do {
                 try await Task.sleep(nanoseconds: 34_000_000)
             } catch {
@@ -691,7 +759,10 @@ public actor MacOSInputController: DesktopToolExecutor {
                 throw error
             }
             if await ledger.hasHeldInputs() {
-                postMouse(type: upType, at: point, button: button, clickCount: c)
+                guard postMouse(type: upType, at: point, button: button, clickCount: c) else {
+                    await releaseAllHeldInputs(at: point)
+                    throw InputControlError.eventUnavailable("\(btnName) mouse-up")
+                }
                 await ledger.markMouseUp(btnName)
             }
             if c < clicks {
@@ -704,13 +775,79 @@ public actor MacOSInputController: DesktopToolExecutor {
         }
     }
 
-    private func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickCount: Int = 1) {
+    /// Gets the pointer onto `point` before input is sent. When `preparePointer` already glided there
+    /// for this action, the engine has revalidated the screen with the pointer in place, so the
+    /// pointer is only confirmed: moving it again would invalidate that check.
+    private func bringPointer(to point: CGPoint, for actionID: String) async throws {
+        let prepared = preparedTarget
+        preparedTarget = nil
+        if let prepared, prepared.actionID == actionID,
+           PointerGlide.hasArrived(Point2D(x: prepared.point.x, y: prepared.point.y), at: Point2D(x: point.x, y: point.y)) {
+            try await confirmPointer(at: point, repostIfMissing: false)
+        } else {
+            try await glidePointer(to: point)
+        }
+    }
+
+    /// Moves the real pointer along the shared trajectory, finishing on the exact target, then
+    /// confirms WindowServer reports the cursor there. This is the only place that moves the
+    /// pointer ahead of a press, so the motion always completes before input is sent.
+    private func glidePointer(to target: CGPoint) async throws {
+        try Task.checkCancellation()
+        guard target.x.isFinite, target.y.isFinite else {
+            throw InputControlError.invalidParameters("Pointer target must be finite")
+        }
+        let current = CGEvent(source: nil)?.location ?? target
+        let glide = PointerGlide(
+            start: Point2D(x: current.x, y: current.y),
+            target: Point2D(x: target.x, y: target.y),
+            displays: Self.activeDisplayBounds(),
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
+        if glide.animates {
+            try await PointerGlideRunner(glide: glide, source: eventSource).run()
+        } else {
+            postMouse(type: .mouseMoved, at: target, button: .left)
+        }
+        try await confirmPointer(at: target, repostIfMissing: true)
+    }
+
+    private func confirmPointer(at target: CGPoint, repostIfMissing: Bool) async throws {
+        let destination = Point2D(x: target.x, y: target.y)
+        for attempt in 0..<10 {
+            try Task.checkCancellation()
+            if let location = CGEvent(source: nil)?.location,
+               PointerGlide.hasArrived(Point2D(x: location.x, y: location.y), at: destination) {
+                return
+            }
+            if repostIfMissing && attempt == 4 {
+                postMouse(type: .mouseMoved, at: target, button: .left)
+            }
+            try await Task.sleep(nanoseconds: 4_000_000)
+        }
+        throw InputControlError.pointerDidNotArrive(x: target.x, y: target.y)
+    }
+
+    private static func activeDisplayBounds() -> [Rect2D] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map {
+            let b = CGDisplayBounds($0)
+            return Rect2D(x: b.origin.x, y: b.origin.y, width: b.width, height: b.height)
+        }
+    }
+
+    @discardableResult
+    private func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, clickCount: Int = 1) -> Bool {
         guard let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
-            return
+            return false
         }
         ev.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
         ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
         ev.post(tap: .cghidEventTap)
+        return true
     }
 
     /// Post Unicode directly so ñ, URLs and punctuation survive non-US input sources.
@@ -944,5 +1081,106 @@ public actor MacOSInputController: DesktopToolExecutor {
             "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
         ]
         return map[normalized]
+    }
+}
+
+/// Delivers a glide's pointer samples from a short-lived time-constrained thread.
+///
+/// Swift concurrency and ordinary thread sleeps are coalesced (30-40 ms per step was measured on
+/// a macOS 26 runner), which turns a 150 ms glide into a few visible jumps. A thread with a
+/// time-constraint policy wakes at its 120 Hz deadlines (8.4 ms median, 12.4 ms worst on the same
+/// runner) independently of the main thread. Each sample is computed from elapsed time, so a late
+/// wake skips ahead rather than slowing the motion, and the final sample is always the target.
+private final class PointerGlideRunner: @unchecked Sendable {
+    private static let frameNanoseconds: UInt64 = 8_333_333
+
+    private let glide: PointerGlide
+    private let source: CGEventSource?
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init(glide: PointerGlide, source: CGEventSource?) {
+        self.glide = glide
+        self.source = source
+    }
+
+    func run() async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let thread = Thread { [self] in
+                    Self.requestFrameDeadlines()
+                    continuation.resume(with: Result { try deliver() })
+                }
+                thread.qualityOfService = .userInteractive
+                thread.name = "Cloudglide pointer glide"
+                thread.start()
+            }
+        } onCancel: {
+            lock.withLock { cancelled = true }
+        }
+    }
+
+    private func deliver() throws {
+        let began = DispatchTime.now().uptimeNanoseconds
+        var frame: UInt64 = 0
+        while true {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsed = Double(now - began) / 1e9
+            post(glide.position(at: elapsed))
+            if glide.isFinished(at: elapsed) { return }
+            frame = max(frame + 1, (now - began) / Self.frameNanoseconds + 1)
+            Self.wait(until: began + frame * Self.frameNanoseconds)
+        }
+    }
+
+    private var previous: Point2D?
+
+    private func post(_ point: Point2D) {
+        guard let event = CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
+                                  mouseCursorPosition: CGPoint(x: point.x, y: point.y), mouseButton: .left) else {
+            return
+        }
+        if let previous {
+            event.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - previous.x).rounded()))
+            event.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - previous.y).rounded()))
+        }
+        previous = point
+        event.setIntegerValueField(.eventSourceUserData, value: MacOSInputController.syntheticEventMarker)
+        event.post(tap: .cghidEventTap)
+    }
+
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    private static func machTicks(nanoseconds: UInt64) -> UInt64 {
+        nanoseconds * UInt64(timebase.denom) / UInt64(timebase.numer)
+    }
+
+    /// Sleeps until an uptime deadline in nanoseconds, the clock `DispatchTime` reports.
+    private static func wait(until deadline: UInt64) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard deadline > now else { return }
+        mach_wait_until(mach_absolute_time() + machTicks(nanoseconds: deadline - now))
+    }
+
+    /// Asks the scheduler for a periodic real-time slot: about 1 ms of work every frame. If the
+    /// request is refused the thread keeps its user-interactive QoS and the motion stays time-based.
+    private static func requestFrameDeadlines() {
+        var policy = thread_time_constraint_policy_data_t(
+            period: UInt32(machTicks(nanoseconds: frameNanoseconds)),
+            computation: UInt32(machTicks(nanoseconds: 1_000_000)),
+            constraint: UInt32(machTicks(nanoseconds: 2_000_000)),
+            preemptible: 1
+        )
+        let count = mach_msg_type_number_t(MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.size)
+        _ = withUnsafeMutablePointer(to: &policy) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                thread_policy_set(pthread_mach_thread_np(pthread_self()), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0, count)
+            }
+        }
     }
 }

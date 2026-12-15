@@ -83,6 +83,44 @@ actor FakeDesktopExecutor: DesktopToolExecutor {
     }
 }
 
+/// Records when the engine asks for the pointer glide relative to input dispatch.
+actor GlidingDesktopExecutor: DesktopToolExecutor {
+    private(set) var log: [String] = []
+    private(set) var executedAtMs: [Double] = []
+    private(set) var glideFinishedAtMs: [Double] = []
+    private(set) var glideStarted = false
+    private let glideNs: UInt64
+
+    init(glideNs: UInt64) {
+        self.glideNs = glideNs
+    }
+
+    func preparePointer(for action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> Bool {
+        log.append("prepare:\(action.kind.rawValue)")
+        guard MacOSInputController.leadsWithPointerMove(action) else {
+            glideFinishedAtMs.append(MonotonicClock.nowMs())
+            return false
+        }
+        glideStarted = true
+        do {
+            try await Task.sleep(nanoseconds: glideNs)
+        } catch {
+            log.append("glide-cancelled")
+            throw error
+        }
+        glideFinishedAtMs.append(MonotonicClock.nowMs())
+        return true
+    }
+
+    func execute(action: DesktopAction, frame: ScreenFrame, mapper: CoordinateMapper) async throws -> ActionOutcome {
+        log.append("execute:\(action.kind.rawValue)")
+        executedAtMs.append(MonotonicClock.nowMs())
+        return ActionOutcome(actionID: action.id, kind: action.kind, succeeded: true, detail: "Executed \(action.kind.rawValue)", durationMs: 1)
+    }
+
+    func releaseAllHeldInputs() async {}
+}
+
 actor FakeSpeechSink: SpeechOutputSink {
     private(set) var spoken: [String] = []
     private(set) var stopCount: Int = 0
@@ -305,6 +343,10 @@ struct CloudglideTestRunner {
             ("Directed desktop requests", { try await DirectedDesktopTests.runAll() }),
             ("TurnEngine cross-app reliability & replanning", { try await TurnEngineReliabilityTests.runAll() }),
             ("Interruption during cursor movement", testCursorStop),
+            ("Input waits for the pointer glide and never dispatches mid-flight", testInputWaitsForPointerGlide),
+            ("Interruption during the pointer glide never presses", testCursorStopDuringGlide),
+            ("A streamed click runs once even when the UI is slow to show it", testStreamedClickRunsOnce),
+            ("Interrupting a streamed click mid-glide stops it before any press", testStreamedGlideStopsOnInterrupt),
             ("Multi-display & Retina coordinate mapping", testMultiDisplayCoordinateMapping),
             ("SafetyPolicy & InputStateLedger release", testSafetyPolicyAndInputLedgerRelease),
             ("ConfirmationIntentClassifier zero-token bilingual approval & safety", testConfirmationIntentClassifier),
@@ -392,6 +434,104 @@ struct CloudglideTestRunner {
         await engine.notifyPhysicalUserInput()
         try expect(await turn.value.cancelled)
         try expect(await desktop.executedActions.isEmpty)
+    }
+
+    static func testInputWaitsForPointerGlide() async throws {
+        for (kind, glides) in [(DesktopActionKind.click, true), (.doubleClick, true), (.rightClick, true), (.move, true), (.scroll, false)] {
+            let desktop = GlidingDesktopExecutor(glideNs: 160_000_000)
+            let action = DesktopAction(kind: kind, x: 120, y: 200)
+            let provider = ScriptedModelProvider(decisions: [ModelDecision(spokenReply: "", actions: [action], done: true)])
+            let engine = TurnEngine(provider: provider, screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]), desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"))
+            let result = await engine.submitInstruction("Act once")
+            try expect(!result.cancelled)
+            let log = await desktop.log
+            try expectEqual(Array(log.prefix(2)), ["prepare:\(kind.rawValue)", "execute:\(kind.rawValue)"])
+            guard let prepared = await desktop.glideFinishedAtMs.first, let executed = await desktop.executedAtMs.first else {
+                throw TestFailure(message: "Missing timing for \(kind.rawValue)")
+            }
+            try expect(executed >= prepared, "Input must follow the completed glide")
+            if glides {
+                try expect(executed - prepared < 150, "A completed glide must not add the fixed dwell (\(kind.rawValue))")
+            } else {
+                try expect(executed - prepared >= 200, "Actions without a glide keep the fixed dwell (\(kind.rawValue))")
+            }
+        }
+    }
+
+    static func testCursorStopDuringGlide() async throws {
+        let desktop = GlidingDesktopExecutor(glideNs: 2_000_000_000)
+        let provider = ScriptedModelProvider(decisions: [ModelDecision(spokenReply: "", actions: [DesktopAction(kind: .click, x: 120, y: 200)], done: true)])
+        let engine = TurnEngine(provider: provider, screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]), desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"))
+        let turn = Task { await engine.submitInstruction("Click") }
+        try await waitUntil { await desktop.glideStarted }
+        await engine.notifyPhysicalUserInput()
+        try expect(await turn.value.cancelled)
+        try expectEqual(await desktop.log, ["prepare:click", "glide-cancelled"])
+    }
+
+    /// Streams one click chunk from a detached task, as the subscription providers do, and
+    /// returns the final decision before the UI has finished presenting the streamed action.
+    private final class FireAndForgetClickProvider: ModelProvider, @unchecked Sendable {
+        let holdDecisionMs: Int
+        init(holdDecisionMs: Int) { self.holdDecisionMs = holdDecisionMs }
+        var capabilities: ProviderCapabilities {
+            ProviderCapabilities(
+                providerID: "fire-and-forget-double", displayName: "Fire and forget double", authMode: .subscriptionCLI,
+                streamingAudioInput: false, streamingAudioOutput: false, streamingVideoInput: false,
+                supportsImages: true, supportsTools: true, supportsStructuredOutput: true, supportsCancellation: true,
+                recommendedPipeline: .hybridProgressiveCascaded, defaultModel: "double", availableModels: ["double"], notes: "Test double"
+            )
+        }
+        func healthCheck() async -> ProviderHealth {
+            ProviderHealth(providerID: "fire-and-forget-double", available: true, reason: "OK", capabilities: capabilities)
+        }
+        func decide(context: TurnContext) async throws -> ModelDecision {
+            try await decideStreaming(context: context, onChunk: { _ in })
+        }
+        func decideStreaming(context: TurnContext, onChunk: @escaping @Sendable (StreamingDecisionChunk) async -> Void) async throws -> ModelDecision {
+            let action = DesktopAction(id: "streamed-click", kind: .click, x: 120, y: 200, reason: "Click once")
+            Task { await onChunk(.action(action, index: 0)) }
+            try await Task.sleep(for: .milliseconds(holdDecisionMs))
+            return ModelDecision(spokenReply: "", actions: [action], needsVerification: false, done: true)
+        }
+    }
+
+    private struct SlowActionStartListener: TurnEventListener {
+        func onEvent(_ event: TurnEvent) async {
+            if case .actionStarted = event { try? await Task.sleep(for: .milliseconds(120)) }
+        }
+    }
+
+    static func testStreamedClickRunsOnce() async throws {
+        let desktop = GlidingDesktopExecutor(glideNs: 20_000_000)
+        let engine = TurnEngine(provider: FireAndForgetClickProvider(holdDecisionMs: 5), screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+                                desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"), config: TurnEngineConfig(verificationSettleMs: 0))
+        _ = await engine.addListener(SlowActionStartListener())
+        _ = await engine.submitInstruction("Click once")
+        let executions = await desktop.log.filter { $0.hasPrefix("execute:") }
+        try expectEqual(executions, ["execute:click"], "The streamed click must run exactly once")
+    }
+
+    static func testStreamedGlideStopsOnInterrupt() async throws {
+        let desktop = GlidingDesktopExecutor(glideNs: 2_000_000_000)
+        let engine = TurnEngine(provider: FireAndForgetClickProvider(holdDecisionMs: 50), screen: FakeScreenCapture(frames: [makeFrame(seq: 1)]),
+                                desktop: desktop, memory: try MemoryStore(databasePath: ":memory:"), config: TurnEngineConfig(verificationSettleMs: 0))
+        let turn = Task { await engine.submitInstruction("Click once") }
+        try await waitUntil { await desktop.glideStarted }
+        // Let the decision return so the loop is waiting on the streamed execution, not the provider.
+        try await Task.sleep(for: .milliseconds(150))
+        _ = await engine.interrupt(reason: "Stop")
+        try await waitUntil { await desktop.log.contains("glide-cancelled") }
+        try expect(await turn.value.cancelled)
+        try expect(!(await desktop.log.contains("execute:click")), "No press may follow an interrupted glide")
+    }
+
+    private static func waitUntil(timeoutMs: Int = 3_000, _ condition: () async -> Bool) async throws {
+        let deadline = MonotonicClock.nowMs() + Double(timeoutMs)
+        while !(await condition()) {
+            guard MonotonicClock.nowMs() < deadline else { throw TestFailure(message: "Timed out waiting for the condition") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     static func testMultiDisplayCoordinateMapping() async throws {

@@ -84,13 +84,10 @@ public final class PhysicalInputMonitor {
     }
 
     private func handleGlobalMouse(_ event: NSEvent) {
+        // Synthetic samples carry their own deltas and never count as the user's motion. They must
+        // not clear the user's accumulated motion either: the pointer glide posts at 120 Hz, which
+        // would otherwise hide a person taking over the mouse mid-glide.
         if Self.isSyntheticEvent(event) {
-            switch event.type {
-            case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-                resetMotionAccumulator()
-            default:
-                break
-            }
             return
         }
 

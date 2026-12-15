@@ -743,13 +743,13 @@ private final class AnnotationCanvasView: NSView {
     lazy var ink = SpatialInk(host: self)
     private(set) var target: CGPoint?
     private let sprite = AgentCursorView()
-    private let eventSource = CGEventSource(stateID: .privateState)
     private var systemCursorHidden = false
     private var cursorDisplay = CGDirectDisplayID()
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var cursorTimeout: Task<Void, Never>?
     private var flight: Flight?
+    private var follow: Follow?
     private var pressStart: CFTimeInterval?
     private var link: CADisplayLink?
     private var dismissal: Task<Void, Never>?
@@ -757,16 +757,22 @@ private final class AnnotationCanvasView: NSView {
     private var ripples: [CALayer] = []
     private var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
+    /// Pointing without moving the real pointer: the sprite flies on its own schedule.
     private struct Flight {
-        let path: PointerTrajectory
-        let destination: Point2D
+        let glide: PointerGlide
         let start: CFTimeInterval
-        let postsEvents: Bool
-        var duration: Double { min(0.48, max(0.14, path.duration)) }
+    }
 
-        func sample(_ elapsed: Double) -> Point2D {
-            path.position(at: min(1, max(0, elapsed / duration)) * path.duration)
-        }
+    /// The input controller moves the real pointer; the sprite is drawn wherever the system
+    /// reports it, so what the user sees is exactly where input is delivered. Tracking continues
+    /// through the press or drag that follows and settles once the pointer has rested with no
+    /// button held; the rest window covers the engine's revalidation before a press.
+    private struct Follow {
+        static let restSeconds: CFTimeInterval = 0.8
+
+        let destination: Point2D
+        var previous: Point2D?
+        var lastMotion: CFTimeInterval
     }
 
     override init(frame frameRect: NSRect) {
@@ -846,6 +852,7 @@ private final class AnnotationCanvasView: NSView {
         fadeStart = nil
         pressStart = nil
         flight = nil
+        follow = nil
         self.target = target
         sprite.alphaValue = 1
         sprite.isHidden = false
@@ -854,24 +861,33 @@ private final class AnnotationCanvasView: NSView {
 
         let mouse = CGEvent(source: nil)?.location ?? CGPoint(x: global.x, y: global.y)
         let start = Point2D(x: mouse.x, y: mouse.y)
-        let postsEvents = moving && AXIsProcessTrusted()
-        if !reduced, hypot(global.x - start.x, global.y - start.y) > 2,
-           let path = PointerTrajectory(start: start, target: global, displays: displays) {
-            flight = Flight(path: path, destination: global, start: CACurrentMediaTime(), postsEvents: postsEvents)
+        if moving && AXIsProcessTrusted() {
+            follow = Follow(destination: global, previous: nil, lastMotion: CACurrentMediaTime())
+            sprite.update(tip: tip(for: start, destination: global))
             startTicks()
-        } else {
-            if postsEvents { postMove(global) }
+        } else if PointerGlide.hasArrived(start, at: global) {
             sprite.update(tip: target)
             settle()
+        } else {
+            let glide = PointerGlide(start: start, target: global, displays: displays, reduceMotion: reduced)
+            if glide.animates {
+                flight = Flight(glide: glide, start: CACurrentMediaTime())
+                startTicks()
+            } else {
+                sprite.update(tip: target)
+                settle()
+            }
         }
     }
 
-    private func postMove(_ point: Point2D) {
-        let location = CGPoint(x: point.x, y: point.y)
-        let event = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved,
-                            mouseCursorPosition: location, mouseButton: .left)
-        event?.setIntegerValueField(.eventSourceUserData, value: MacOSInputController.syntheticEventMarker)
-        event?.post(tap: .cghidEventTap)
+    /// Maps a global CoreGraphics point to this canvas using the target as the shared anchor.
+    private func tip(for point: Point2D, destination: Point2D) -> CGPoint {
+        guard let target else { return .zero }
+        return CGPoint(x: target.x + (point.x - destination.x), y: target.y - (point.y - destination.y))
+    }
+
+    private static func lean(from previous: Point2D, to point: Point2D) -> CGFloat {
+        0.13 * tanh((previous.x - point.x + 0.25 * (point.y - previous.y)) / 38)
     }
 
     private func startTicks() {
@@ -902,9 +918,10 @@ private final class AnnotationCanvasView: NSView {
     func pulse() {
         guard let target else { return }
         hideSystemCursor()
-        // The input controller already delivered the click. Never send a late
-        // hover sample after it, even if WindowServer delayed the last frame.
+        // The input controller delivered the click only after the pointer arrived,
+        // so the press is drawn on the target rather than wherever a frame stalled.
         flight = nil
+        follow = nil
         fadeStart = nil
         sprite.alphaValue = 1
         ink.activity?.alphaValue = 1
@@ -926,21 +943,36 @@ private final class AnnotationCanvasView: NSView {
             if t >= 1 { hidePointerGuide() }
             return
         }
-        if let flight {
+        if var follow {
+            guard let location = CGEvent(source: nil)?.location else { return }
+            let point = Point2D(x: location.x, y: location.y)
+            if let previous = follow.previous, previous == point {
+                if NSEvent.pressedMouseButtons == 0,
+                   now - follow.lastMotion >= Follow.restSeconds {
+                    self.follow = nil
+                    sprite.update(tip: tip(for: point, destination: follow.destination))
+                    settle()
+                    return
+                }
+                sprite.update(tip: tip(for: point, destination: follow.destination))
+            } else {
+                let lean = follow.previous.map { Self.lean(from: $0, to: point) } ?? 0
+                sprite.update(tip: tip(for: point, destination: follow.destination), lean: lean)
+                follow.lastMotion = now
+            }
+            follow.previous = point
+            self.follow = follow
+        } else if let flight {
             guard NSEvent.pressedMouseButtons == 0 else { hidePointerGuide(); return }
-            let elapsed = reduced ? flight.duration : now - flight.start
-            let point = flight.sample(elapsed)
-            if flight.postsEvents { postMove(point) }
-            let tip = CGPoint(x: target.x + (point.x - flight.destination.x),
-                              y: target.y - (point.y - flight.destination.y))
-            if elapsed >= flight.duration {
+            let elapsed = now - flight.start
+            if flight.glide.isFinished(at: elapsed) {
                 self.flight = nil
                 sprite.update(tip: target)
                 settle()
             } else {
-                let previous = flight.sample(elapsed - 0.016)
-                let lean = 0.13 * tanh((previous.x - point.x + 0.25 * (point.y - previous.y)) / 38)
-                sprite.update(tip: tip, lean: lean)
+                let point = flight.glide.position(at: elapsed)
+                let lean = Self.lean(from: flight.glide.position(at: elapsed - 0.016), to: point)
+                sprite.update(tip: tip(for: point, destination: flight.glide.target), lean: lean)
             }
         } else if let pressStart {
             let t = min(1, (now - pressStart) / 0.24)
@@ -1002,6 +1034,7 @@ private final class AnnotationCanvasView: NSView {
         stopTicks()
         target = nil
         flight = nil
+        follow = nil
         pressStart = nil
         fadeStart = nil
         sprite.isHidden = true
