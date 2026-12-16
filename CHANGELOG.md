@@ -12,15 +12,16 @@ See the [release policy](docs/RELEASING.md) for the criteria for publishing a st
 
 ### Fixed
 
-- Download voice models off the main thread at full network speed and resume an interrupted download instead of starting over. [#5](https://github.com/zqkra/cloudglide/pull/5)
-- Keep waiting on exports, renders, uploads and other long operations until the result can be verified instead of ending with "Could not verify the task in this turn." [#6](https://github.com/zqkra/cloudglide/pull/6)
+- Download voice models in the background without slowing the app, and resume an interrupted download when the server supports it. [#5](https://github.com/zqkra/cloudglide/pull/5)
+- Keep waiting on exports, renders, uploads and other long operations for up to five minutes per turn instead of ending with "Could not verify the task in this turn." If the operation is still running, say "continue" to keep checking. [#6](https://github.com/zqkra/cloudglide/pull/6)
 - Glide the pointer all the way to its target and press only after it arrives. If the pointer cannot reach the target, the action fails instead of reporting success. [#9](https://github.com/zqkra/cloudglide/pull/9)
-- Drag files into web upload areas such as YouTube Studio and Gmail reliably. Cloudglide can drop a file by its path without a Finder window and asks before dropping hidden, system or credential files. [#8](https://github.com/zqkra/cloudglide/pull/8)
+- Improve dragging files into web upload areas. Cloudglide holds the drag long enough for the page to accept it, can drop a file by its path without a Finder window and asks for confirmation when it recognizes a sensitive path or filename. [#8](https://github.com/zqkra/cloudglide/pull/8)
 - Show "You’re up to date" instead of an error when checking for updates on a test build, and skip update feed entries Cloudglide does not recognize. [#10](https://github.com/zqkra/cloudglide/pull/10)
 - Wait for the previous copy to finish shutting down before the next one takes over shortcuts and storage after a restart or update. [#2](https://github.com/zqkra/cloudglide/pull/2) [#3](https://github.com/zqkra/cloudglide/pull/3)
 - Keep setup on the Permissions step when opening macOS settings. [#3](https://github.com/zqkra/cloudglide/pull/3)
-- Stop the active OpenAI task when its saved API key is removed and distinguish authentication errors from billing and rate limits. [#3](https://github.com/zqkra/cloudglide/pull/3)
+- Stop the active OpenAI task when its saved API key is removed and distinguish API key, access and billing problems from rate limits. [#3](https://github.com/zqkra/cloudglide/pull/3)
 - Cancel pending Codex and ACP connections on interruption and handle an agent disconnecting during startup. [#3](https://github.com/zqkra/cloudglide/pull/3)
+- Switch a saved OpenCode Go selection of the retired `kimi-k2.6` or `kimi-k2.7-code` models to the default `kimi-k3`. [#3](https://github.com/zqkra/cloudglide/pull/3)
 
 ## [0.6.0](https://github.com/zqkra/cloudglide/releases/tag/v0.6.0) · 2026-12-15
 
