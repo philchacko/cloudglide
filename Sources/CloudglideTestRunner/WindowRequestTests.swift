@@ -1023,18 +1023,21 @@ public enum WindowRequestTests {
         do {
             let env = MockWindowEnvironment()
             let exec = MockDesktopExecutor()
+            let (moved, movedContinuation) = AsyncStream<Void>.makeStream()
             let task = Task { @MainActor () async throws -> String? in
-                try await WindowControl.perform(
+                defer { movedContinuation.finish() }
+                return try await WindowControl.perform(
                     .close,
                     executor: exec,
                     environment: env,
-                    dwellMs: 215,
+                    dwellMs: 60_000,
                     verificationDelaysMs: [50],
-                    onMove: { _, _ in },
+                    onMove: { _, _ in movedContinuation.yield() },
                     onClick: {}
                 )
             }
-            try await Task.sleep(for: .milliseconds(45))
+            var movedIterator = moved.makeAsyncIterator()
+            try check(await movedIterator.next() != nil, "Expected the pointer to move before the dwell")
             task.cancel()
             do {
                 _ = try await task.value
@@ -1050,18 +1053,21 @@ public enum WindowRequestTests {
             let env = MockWindowEnvironment()
             env.postClickSequence = [.unchanged, .unchanged, .unchanged]
             let exec = MockDesktopExecutor()
+            let (clicked, clickedContinuation) = AsyncStream<Void>.makeStream()
             let task = Task { @MainActor () async throws -> String? in
-                try await WindowControl.perform(
+                defer { clickedContinuation.finish() }
+                return try await WindowControl.perform(
                     .minimize,
                     executor: exec,
                     environment: env,
                     dwellMs: 10,
-                    verificationDelaysMs: [180, 180],
+                    verificationDelaysMs: [60_000, 60_000],
                     onMove: { _, _ in },
-                    onClick: {}
+                    onClick: { clickedContinuation.yield() }
                 )
             }
-            try await Task.sleep(for: .milliseconds(55))
+            var clickedIterator = clicked.makeAsyncIterator()
+            try check(await clickedIterator.next() != nil, "Expected the click before verification")
             task.cancel()
             do {
                 _ = try await task.value
