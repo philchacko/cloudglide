@@ -38,7 +38,7 @@ Record lesser known issues and workarounds in the release notes. For a changed i
 ## Prepare a candidate
 
 1. [Open a release issue](https://github.com/zqkra/cloudglide/issues/new?template=release.md) from the [checklist](../.github/ISSUE_TEMPLATE/release.md). Assign an owner. Link the previous release, the proposed changes and evidence. Anyone can propose a release. A maintainer must approve publication for the exact candidate.
-2. Use `vMAJOR.MINOR.PATCH` for the tag. Increment PATCH for compatible fixes, MINOR for new capabilities and MAJOR for incompatible changes. Reset lower components to zero. Keep internal candidates in drafts. Only a stable release should become GitHub's latest release.
+2. Use `vMAJOR.MINOR.PATCH` for the tag. Increment PATCH for compatible fixes, MINOR for new capabilities and MAJOR for incompatible changes. Reset lower components to zero. Keep internal candidates in drafts. Only a stable release should become GitHub's latest release. [Versions and release channels](VERSIONING.md) covers build numbers, release candidates and how the updater reads the feed.
 3. Prepare one release PR. Update `CFBundleShortVersionString` and increase `CFBundleVersion` in [build-app.sh](../scripts/build-app.sh). Match the default version in [build-dmg.sh](../scripts/build-dmg.sh) and the build examples in the [README](../README.md). Move only included entries to the dated section in the changelog. Leave a fresh Unreleased section.
 4. After review and CI, record the exact commit and build from a clean checkout. If the candidate changes, repeat the affected checks. Any new DMG needs a new digest, approval and observation period.
 

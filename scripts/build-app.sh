@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Cloudglide"
 BUILD_CONFIG="${1:-release}"
 # The committed release version. Override both values to build a release candidate from a clean checkout.
-VERSION="${CLOUDGLIDE_VERSION:-0.6.0}"
-BUILD_NUMBER="${CLOUDGLIDE_BUILD_NUMBER:-6}"
+VERSION="${CLOUDGLIDE_VERSION:-0.7.0}"
+BUILD_NUMBER="${CLOUDGLIDE_BUILD_NUMBER:-10}"
 if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$ ]]; then
   echo "Error: CLOUDGLIDE_VERSION must be MAJOR.MINOR.PATCH with an optional SemVer pre-release, such as 0.7.0-rc.1." >&2
   exit 2

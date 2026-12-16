@@ -4,8 +4,19 @@ See the [release policy](docs/RELEASING.md) for the criteria for publishing a st
 
 ## Unreleased
 
+## [0.7.0](https://github.com/zqkra/cloudglide/releases/tag/v0.7.0) · 2026-12-16
+
+### Added
+
+- Prepare the likely app or website while you are still speaking and start the final transcription after 200 ms of silence. Every action is still decided on the final transcript, so nothing is clicked, typed or opened on a guess. [#7](https://github.com/zqkra/cloudglide/pull/7)
+
 ### Fixed
 
+- Download voice models off the main thread at full network speed and resume an interrupted download instead of starting over. [#5](https://github.com/zqkra/cloudglide/pull/5)
+- Keep waiting on exports, renders, uploads and other long operations until the result can be verified instead of ending with "Could not verify the task in this turn." [#6](https://github.com/zqkra/cloudglide/pull/6)
+- Glide the pointer all the way to its target and press only after it arrives. If the pointer cannot reach the target, the action fails instead of reporting success. [#9](https://github.com/zqkra/cloudglide/pull/9)
+- Drag files into web upload areas such as YouTube Studio and Gmail reliably. Cloudglide can drop a file by its path without a Finder window and asks before dropping hidden, system or credential files. [#8](https://github.com/zqkra/cloudglide/pull/8)
+- Show "You’re up to date" instead of an error when checking for updates on a test build, and skip update feed entries Cloudglide does not recognize. [#10](https://github.com/zqkra/cloudglide/pull/10)
 - Wait for the previous copy to finish shutting down before the next one takes over shortcuts and storage after a restart or update. [#2](https://github.com/zqkra/cloudglide/pull/2) [#3](https://github.com/zqkra/cloudglide/pull/3)
 - Keep setup on the Permissions step when opening macOS settings. [#3](https://github.com/zqkra/cloudglide/pull/3)
 - Stop the active OpenAI task when its saved API key is removed and distinguish authentication errors from billing and rate limits. [#3](https://github.com/zqkra/cloudglide/pull/3)
