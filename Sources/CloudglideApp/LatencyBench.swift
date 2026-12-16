@@ -26,6 +26,10 @@ struct LatencyBenchOptions {
     let settleMs: UInt64
     let timeoutSeconds: Double
     let force: Bool
+    /// Browser for `openURL` preparations (app name or bundle path); the default browser when nil.
+    let browser: String?
+    /// Seconds without keyboard or mouse input required before each utterance; 0 disables the gate.
+    let idleGateSeconds: Double
 
     static func parse(_ args: [String]) throws -> LatencyBenchOptions {
         func value(_ flag: String) -> String? {
@@ -47,7 +51,9 @@ struct LatencyBenchOptions {
             warmups: max(0, Int(value("--warmups") ?? "1") ?? 1),
             settleMs: UInt64(max(0, Int(value("--settle-ms") ?? "1500") ?? 1500)),
             timeoutSeconds: max(5, Double(value("--timeout") ?? "45") ?? 45),
-            force: args.contains("--force")
+            force: args.contains("--force"),
+            browser: value("--browser"),
+            idleGateSeconds: max(0, Double(value("--idle-gate") ?? "0") ?? 0)
         )
     }
 
@@ -482,6 +488,7 @@ enum LatencyPipelineBench {
         capture.stop()
         var environment = LatencyBenchAudio.environment(chunkMs: options.chunkMs)
         environment["Recognizer"] = "\(await stt.currentModelOption().displayName) on \(backend)"
+        await stt.close()
         environment["Scope"] = "Headless: detector, recognizer, speculation and router only (no provider, no input)"
         let result = LatencyBenchResult(
             mode: "pipeline", machine: ProcessInfo.processInfo.hostName,

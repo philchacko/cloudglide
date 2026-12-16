@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit
 import CloudglideCore
 import CloudglideMacOS
 import CloudglideUI
@@ -46,6 +47,9 @@ final class LatencyBenchDriver {
     private var stagedFiles: [URL] = []
     private var temporaryFiles: [URL] = []
     private var log = ""
+    private var appsRunningAtStart: Set<String> = []
+    /// Apps the corpus opens; the ones that were not running before the benchmark are quit afterwards.
+    private var benchmarkApps: Set<String> = ["com.apple.calculator", "com.apple.TextEdit", "com.apple.Chess"]
 
     init(vm: CloudglideViewModel, session: LatencyBenchSession) {
         self.vm = vm
@@ -53,6 +57,7 @@ final class LatencyBenchDriver {
     }
 
     func run() async -> Int32 {
+        appsRunningAtStart = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         defer { cleanUp() }
         let options = session.options
         say("Cloudglide latency benchmark: \(session.items.count) utterances x \(options.runs) run(s), replay buffer \(options.chunkMs) ms")
@@ -77,7 +82,11 @@ final class LatencyBenchDriver {
         var results: [LatencyBenchItemResult] = []
         for run in 1...options.runs {
             for item in session.items {
-                let result = await play(item, run: run)
+                var result = await play(item, run: run)
+                if ["cancelled", "superseded"].contains(result.trace?.outcome ?? "") {
+                    say("\(item.id) run \(run) was interrupted (\(result.trace?.outcome ?? "")); retrying once")
+                    result = await play(item, run: run)
+                }
                 results.append(result)
                 let e2e = result.endToEndMs.map { String(format: "%.0f ms", $0) } ?? "-"
                 say("\(item.id) run \(run): '\(result.transcript ?? "-")' route=\(result.route ?? "-") prewarm=\(result.trace?.attributes["prewarm"] ?? "-") spoken end -> first input \(e2e) [\(result.error ?? result.trace?.outcome ?? "no trace")]")
@@ -111,6 +120,7 @@ final class LatencyBenchDriver {
                                    expectedRoute: item.expectedRoute, text: item.text, trace: nil, traceCount: 0, error: message)
         }
         guard let samples = session.audio[item.id] else { return failed("no audio") }
+        await waitForIdleDesktop()
         do {
             try await prepare(item)
         } catch {
@@ -169,7 +179,16 @@ final class LatencyBenchDriver {
                 let url = step.value.hasPrefix("http://") || step.value.hasPrefix("https://")
                     ? URL(string: step.value)
                     : URL(fileURLWithPath: step.value, relativeTo: session.options.corpusDirectory).standardizedFileURL
-                guard let url, NSWorkspace.shared.open(url) else { throw PCMWave.Error.invalid("Could not open \(step.value)") }
+                guard let url else { throw PCMWave.Error.invalid("Could not open \(step.value)") }
+                if let browser = session.options.browser {
+                    let app = try await resolveApp(browser)
+                    if let id = Bundle(url: app.url)?.bundleIdentifier { benchmarkApps.insert(id) }
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    configuration.activates = true
+                    _ = try await NSWorkspace.shared.open([url], withApplicationAt: app.url, configuration: configuration)
+                } else if !NSWorkspace.shared.open(url) {
+                    throw PCMWave.Error.invalid("Could not open \(step.value)")
+                }
             case "openNewFile":
                 let app = try await resolveApp(step.value)
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent("cloudglide-latency-\(item.id)-\(UUID().uuidString.prefix(6)).txt")
@@ -191,6 +210,11 @@ final class LatencyBenchDriver {
     }
 
     private func resolveApp(_ name: String) async throws -> InstalledApplicationIndex.Application {
+        if name.hasPrefix("/") {
+            let url = URL(fileURLWithPath: name)
+            guard let id = Bundle(url: url)?.bundleIdentifier else { throw PCMWave.Error.invalid("\(name) is not an app bundle") }
+            return InstalledApplicationIndex.Application(url: url, bundleID: id)
+        }
         guard let app = try await InstalledApplicationIndex.shared.resolveFlexible(name) else {
             throw PCMWave.Error.invalid("\(name) is not installed")
         }
@@ -206,7 +230,35 @@ final class LatencyBenchDriver {
         return condition()
     }
 
+    /// Waits until nobody has used the keyboard or mouse for `--idle-gate` seconds.
+    private func waitForIdleDesktop() async {
+        let gate = session.options.idleGateSeconds
+        guard gate > 0 else { return }
+        var announced = false
+        while let idle = Self.hidIdleSeconds(), idle < gate {
+            if !announced {
+                say("  waiting for \(Int(gate)) s without keyboard or mouse input (idle \(Int(idle)) s)")
+                announced = true
+            }
+            try? await Task.sleep(for: .seconds(max(1, min(5, gate - idle))))
+        }
+    }
+
+    private static func hidIdleSeconds() -> Double? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let value = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? NSNumber else { return nil }
+        return value.doubleValue / 1_000_000_000
+    }
+
     private func cleanUp() {
+        for app in NSWorkspace.shared.runningApplications {
+            guard let id = app.bundleIdentifier, benchmarkApps.contains(id), !appsRunningAtStart.contains(id) else { continue }
+            say("Quitting \(app.localizedName ?? id), which the benchmark opened")
+            app.terminate()
+        }
         for url in stagedFiles + temporaryFiles { try? FileManager.default.removeItem(at: url) }
         try? FileManager.default.removeItem(atPath: session.memoryPath)
         for suffix in ["-wal", "-shm"] { try? FileManager.default.removeItem(atPath: session.memoryPath + suffix) }

@@ -170,13 +170,14 @@ public struct LatencyBenchResult: Codable, Sendable, Equatable {
         out += "(posted event, pointer glide start, app activation or URL open).\n\n"
         out += LatencyReport.markdown(groups)
         out += "### Per utterance\n\n"
-        out += "| id | run | route (expected) | transcript | prewarm | spoken end -> first input ms | outcome |\n"
-        out += "| --- | ---: | --- | --- | --- | ---: | --- |\n"
+        out += "| id | run | route (expected) | transcript | prewarm | spoken end -> transcript ms | spoken end -> first input ms | outcome |\n"
+        out += "| --- | ---: | --- | --- | --- | ---: | ---: | --- |\n"
         for item in items {
             let route = "\(item.route ?? "-") (\(item.expectedRoute))"
             let transcript = (item.transcript ?? "-").replacingOccurrences(of: "|", with: "/")
             let outcome = item.error ?? (item.trace?.outcome ?? "no trace") + (item.traceCount > 1 ? ", split into \(item.traceCount)" : "")
-            out += "| \(item.id) | \(item.run) | \(route) | \(transcript) | \(item.trace?.attributes["prewarm"] ?? "-") | \(fmt(item.endToEndMs)) | \(outcome) |\n"
+            let toTranscript = item.trace?.interval(from: [.audioSpeechEnd], to: [.transcriptFinal])
+            out += "| \(item.id) | \(item.run) | \(route) | \(transcript) | \(item.trace?.attributes["prewarm"] ?? "-") | \(fmt(toTranscript)) | \(fmt(item.endToEndMs)) | \(outcome) |\n"
         }
         return out
     }
