@@ -111,9 +111,34 @@ enum LatencyBenchAudio {
         }
     }
 
+    /// Voices that are always installed but are sound effects rather than speech.
+    private static let noveltyVoices: Set<String> = [
+        "Albert", "Bad News", "Bahh", "Bells", "Boing", "Bubbles", "Cellos", "Wobble", "Good News",
+        "Jester", "Organ", "Superstar", "Trinoids", "Whisper", "Zarvox", "Junior", "Ralph", "Fred", "Kathy"
+    ]
+    private static let defaultVoices = ["es": ["Paulina", "Mónica"], "en": ["Samantha", "Daniel"]]
+
+    /// `say` silently falls back to the system voice for a name it does not have, and some installed
+    /// voices are not listed by `say -v ?`. A voice exists when its output differs from the fallback's.
+    static func isAvailable(voice: String) -> Bool {
+        let directory = FileManager.default.temporaryDirectory
+        let probe = directory.appendingPathComponent("cloudglide-voice-\(UUID().uuidString).aiff")
+        let fallback = directory.appendingPathComponent("cloudglide-voice-\(UUID().uuidString).aiff")
+        defer {
+            try? FileManager.default.removeItem(at: probe)
+            try? FileManager.default.removeItem(at: fallback)
+        }
+        guard run("/usr/bin/say", ["-v", voice, "-o", probe.path, "uno dos"]) != nil,
+              run("/usr/bin/say", ["-v", "Cloudglide No Such Voice", "-o", fallback.path, "uno dos"]) != nil,
+              let a = try? Data(contentsOf: probe), let b = try? Data(contentsOf: fallback) else { return false }
+        return a != b
+    }
+
     static func voice(for item: LatencyCorpus.Item, installed: [(name: String, locale: String)]) -> String? {
-        if let preferred = item.voice, installed.contains(where: { $0.name == preferred }) { return preferred }
-        return installed.first(where: { $0.locale.hasPrefix(item.language + "_") })?.name
+        let preferred = [item.voice].compactMap { $0 } + (defaultVoices[item.language] ?? [])
+        if let voice = preferred.first(where: isAvailable(voice:)) { return voice }
+        let listed = installed.filter { $0.locale.hasPrefix(item.language + "_") && !noveltyVoices.contains($0.name) }
+        return listed.first?.name
     }
 
     static func synthesize(_ item: LatencyCorpus.Item, voice: String, to url: URL) throws {
