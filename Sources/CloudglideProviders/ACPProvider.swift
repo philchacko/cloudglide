@@ -843,11 +843,17 @@ public final class ACPProvider: ModelProvider, Sendable {
             throw ProviderError.binaryNotFound(commandPath)
         }
         let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
+        let systemInstructions = DecisionPrompt.buildSystemInstructions()
+        let userPrompt = DecisionPrompt.buildUserPrompt(context: context)
+        let imageBase64 = context.frame.jpegData.base64EncodedString()
+        let trace = LatencyTrace.current
+        trace?.mark(.modelRequestSent)
         let result = try await persistentSession.promptWithUsage(
-            systemInstructions: DecisionPrompt.buildSystemInstructions(),
-            userPrompt: DecisionPrompt.buildUserPrompt(context: context),
-            imageBase64: context.frame.jpegData.base64EncodedString(),
+            systemInstructions: systemInstructions,
+            userPrompt: userPrompt,
+            imageBase64: imageBase64,
             onDelta: { delta in
+                trace?.mark(.firstToken)
                 let chunks = parserLock.withLock { $0.feed(delta) }
                 guard !chunks.isEmpty else { return }
                 Task {

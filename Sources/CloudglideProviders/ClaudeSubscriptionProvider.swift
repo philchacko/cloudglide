@@ -393,10 +393,13 @@ public final class ClaudeSubscriptionProvider: ModelProvider, Sendable {
         // Primary path: persistent warm stream-json session with incremental action/annotation streaming
         do {
             let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
+            let trace = LatencyTrace.current
+            trace?.mark(.modelRequestSent)
             let result = try await persistentSession.sendTurn(
                 userText: userPrompt,
                 imageBase64: b64,
                 onDelta: { delta in
+                    trace?.mark(.firstToken)
                     let chunks = parserLock.withLock { $0.feed(delta) }
                     guard !chunks.isEmpty else { return }
                     Task {

@@ -250,11 +250,14 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
             do {
                 let userPrompt = DecisionPrompt.buildUserPrompt(context: context)
                 let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
+                let trace = LatencyTrace.current
+                trace?.mark(.modelRequestSent)
                 let streamRes = try await appServer.decide(
                     promptText: userPrompt,
                     imageURL: tempImageURL,
                     timeoutSeconds: timeoutSeconds,
                     onDelta: { delta in
+                        trace?.mark(.firstToken)
                         let chunks = parserLock.withLock { $0.feed(delta) }
                         guard !chunks.isEmpty else { return }
                         Task {
