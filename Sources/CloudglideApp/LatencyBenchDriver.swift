@@ -174,7 +174,7 @@ final class LatencyBenchDriver {
                 let app = try await resolveApp(step.value)
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.activates = true
-                _ = try await NSWorkspace.shared.openApplication(at: app.url, configuration: configuration)
+                _ = try await NSWorkspace.shared.openApplication(at: app, configuration: configuration)
             case "openURL":
                 let url = step.value.hasPrefix("http://") || step.value.hasPrefix("https://")
                     ? URL(string: step.value)
@@ -182,10 +182,10 @@ final class LatencyBenchDriver {
                 guard let url else { throw PCMWave.Error.invalid("Could not open \(step.value)") }
                 if let browser = session.options.browser {
                     let app = try await resolveApp(browser)
-                    if let id = Bundle(url: app.url)?.bundleIdentifier { benchmarkApps.insert(id) }
+                    if let id = Bundle(url: app)?.bundleIdentifier { benchmarkApps.insert(id) }
                     let configuration = NSWorkspace.OpenConfiguration()
                     configuration.activates = true
-                    _ = try await NSWorkspace.shared.open([url], withApplicationAt: app.url, configuration: configuration)
+                    _ = try await NSWorkspace.shared.open([url], withApplicationAt: app, configuration: configuration)
                 } else if !NSWorkspace.shared.open(url) {
                     throw PCMWave.Error.invalid("Could not open \(step.value)")
                 }
@@ -196,7 +196,7 @@ final class LatencyBenchDriver {
                 temporaryFiles.append(file)
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.activates = true
-                _ = try await NSWorkspace.shared.open([file], withApplicationAt: app.url, configuration: configuration)
+                _ = try await NSWorkspace.shared.open([file], withApplicationAt: app, configuration: configuration)
             case "stageFile":
                 let url = URL(fileURLWithPath: (step.value as NSString).expandingTildeInPath)
                 if !FileManager.default.fileExists(atPath: url.path) {
@@ -209,16 +209,16 @@ final class LatencyBenchDriver {
         }
     }
 
-    private func resolveApp(_ name: String) async throws -> InstalledApplicationIndex.Application {
+    private func resolveApp(_ name: String) async throws -> URL {
         if name.hasPrefix("/") {
             let url = URL(fileURLWithPath: name)
-            guard let id = Bundle(url: url)?.bundleIdentifier else { throw PCMWave.Error.invalid("\(name) is not an app bundle") }
-            return InstalledApplicationIndex.Application(url: url, bundleID: id)
+            guard Bundle(url: url)?.bundleIdentifier != nil else { throw PCMWave.Error.invalid("\(name) is not an app bundle") }
+            return url
         }
         guard let app = try await InstalledApplicationIndex.shared.resolveFlexible(name) else {
             throw PCMWave.Error.invalid("\(name) is not installed")
         }
-        return app
+        return app.url
     }
 
     private func waitUntil(seconds: Double, _ condition: @MainActor () -> Bool) async -> Bool {
