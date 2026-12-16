@@ -100,12 +100,12 @@ Requires macOS 14+ on Apple Silicon and Swift 6.4 (Xcode 27 or its command line 
 
 ```sh
 ./scripts/build-app.sh release
-./scripts/build-dmg.sh 0.6.0
+./scripts/build-dmg.sh 0.7.0
 codesign --verify --deep --strict dist/Cloudglide.app
-codesign --verify dist/Cloudglide-0.6.0-macos-arm64.dmg
+codesign --verify dist/Cloudglide-0.7.0-macos-arm64.dmg
 ```
 
-For official distribution, set `CLOUDGLIDE_NOTARY_PROFILE` to an existing notarytool profile when building the DMG. Then run `./scripts/verify-release.sh 0.6.0`. This checks the checksum, bundle, Apple Silicon binary, Developer ID, secure timestamps, stapled ticket and Gatekeeper assessment. A local development build may fail these distribution checks.
+For official distribution, set `CLOUDGLIDE_NOTARY_PROFILE` to an existing notarytool profile when building the DMG. Then run `./scripts/verify-release.sh 0.7.0`. This checks the checksum, bundle, Apple Silicon binary, Developer ID, secure timestamps, stapled ticket and Gatekeeper assessment. A local development build may fail these distribution checks.
 
 Run the test suite and environment check with
 
