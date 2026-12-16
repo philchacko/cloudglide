@@ -18,10 +18,14 @@ jobs:
     name: Build and test on Apple Silicon
     runs-on: xcode-27
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: Cloudglide-CI
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          path: Cloudglide-CI
       - name: Check the toolchain and packaging scripts
         run: |
           swift --version
@@ -44,4 +48,5 @@ jobs:
         run: |
           codesign --verify --deep --strict dist/Cloudglide.app
           test -s dist/Cloudglide.app/Contents/Resources/Cloudglide.icns
+          test -s dist/Cloudglide.app/Contents/Resources/LICENSE
           lipo -verify_arch arm64 dist/Cloudglide.app/Contents/MacOS/Cloudglide
