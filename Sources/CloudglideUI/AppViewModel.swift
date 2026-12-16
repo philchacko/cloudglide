@@ -1572,7 +1572,6 @@ public final class CloudglideViewModel: ObservableObject {
                     localExecutionActive = true
                     trace?.mark(.routed)
                     trace?.annotate("route", "local")
-                    trace?.mark(.actionDecided)
                     trace?.mark(.actionStarted)
                     state = .acting(label: Self.desktopStatus(parsedDirect))
                     let directReply: String? = await LatencyTrace.$current.withValue(trace) {

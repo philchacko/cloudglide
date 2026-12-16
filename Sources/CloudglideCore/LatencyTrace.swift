@@ -30,6 +30,8 @@ public enum LatencyStage: String, Codable, CaseIterable, Sendable {
     case routed
     /// The turn engine started the turn (task bookkeeping comes next).
     case turnStarted
+    /// Task bookkeeping is done and the engine asks for the decision frame.
+    case frameRequested
     /// The decision frame (latest capture or a fresh one) is in hand.
     case frameAcquired
     /// The engine called the provider.
@@ -38,7 +40,7 @@ public enum LatencyStage: String, Codable, CaseIterable, Sendable {
     case modelRequestSent
     /// The provider received the first streamed text.
     case firstToken
-    /// The first executable action was parsed (streamed, or from the complete reply).
+    /// The model's first executable action was parsed (streamed, or from the complete reply).
     case actionDecided
     /// The provider returned the complete decision.
     case modelResponseComplete

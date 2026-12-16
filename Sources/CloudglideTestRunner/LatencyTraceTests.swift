@@ -101,6 +101,11 @@ enum LatencyTraceTests {
         try expectEqual(all?.summary.p50Ms, 470, "Nearest-rank p50 of two samples is the lower one")
         try expectEqual(all?.summary.p95Ms, 1310)
         try expect(LatencyReport.markdown(groups).contains("| Spoken end -> first visible action | 2 | 470 | 1310 |"))
+        let fallback = record(3, route: "local-then-model", marks: [.voiceEnd: 0, .routed: 400, .actionStarted: 401, .actionDecided: 2_000])
+        try expect(LatencySegment.stageBreakdown.first { $0.name.hasPrefix("Action handoff") }?.value(in: fallback) == nil,
+                   "Stages from a local attempt and the model fallback are not subtracted")
+        let lag = LatencySegment.endToEnd.first { $0.name.hasPrefix("Capture lag") }
+        try expectEqual(lag?.value(in: record(4, route: "model", marks: [.audioSpeechEnd: 50, .voiceEnd: 20])), -30, "Capture lag keeps its sign")
     }
 
     static func waveDecodingAndGroundTruth() throws {
@@ -165,7 +170,7 @@ enum LatencyTraceTests {
         let result = await LatencyTrace.$current.withValue(trace) { await engine.submitInstruction("Baja un poco") }
         try expect(result.succeeded)
         try expect(await desktop.sawTrace, "The executor runs with the command's trace")
-        let order: [LatencyStage] = [.turnStarted, .frameAcquired, .modelCallStarted, .modelResponseComplete, .actionStarted, .inputDispatched, .actionConfirmed]
+        let order: [LatencyStage] = [.turnStarted, .frameRequested, .frameAcquired, .modelCallStarted, .modelResponseComplete, .actionStarted, .inputDispatched, .actionConfirmed]
         let times = try order.map { stage -> Double in
             guard let t = trace.timestamp(of: stage) else { throw TestFailure(message: "Missing \(stage.rawValue)") }
             return t

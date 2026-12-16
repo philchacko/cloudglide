@@ -614,6 +614,7 @@ public actor TurnEngine {
 
             // 1. Perceive current screen
             let frame: ScreenFrame
+            trace?.mark(.frameRequested)
             do {
                 frame = try await acquireDecisionFrame(step: step)
                 trace?.mark(.frameAcquired)

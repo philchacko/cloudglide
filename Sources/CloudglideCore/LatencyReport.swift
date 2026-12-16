@@ -6,11 +6,14 @@ public struct LatencySegment: Sendable, Equatable {
     public let name: String
     public let from: [LatencyStage]
     public let to: [LatencyStage]
+    /// True for differences that can legitimately be negative, such as capture lag.
+    public let signed: Bool
 
-    public init(_ name: String, from: [LatencyStage], to: [LatencyStage]) {
+    public init(_ name: String, from: [LatencyStage], to: [LatencyStage], signed: Bool = false) {
         self.name = name
         self.from = from
         self.to = to
+        self.signed = signed
     }
 
     /// The first visible action is the first OS-visible input. Executors that do not report it
@@ -23,13 +26,14 @@ public struct LatencySegment: Sendable, Equatable {
         LatencySegment("Final transcript (endpoint -> text)", from: [.endpointDetected], to: [.transcriptFinal]),
         LatencySegment("Routing (text -> route)", from: [.transcriptFinal], to: [.routed]),
         LatencySegment("Turn start (route -> engine)", from: [.routed], to: [.turnStarted]),
-        LatencySegment("Task bookkeeping + frame", from: [.turnStarted], to: [.frameAcquired]),
+        LatencySegment("Task bookkeeping (memory store)", from: [.turnStarted], to: [.frameRequested]),
+        LatencySegment("Decision frame", from: [.frameRequested, .turnStarted], to: [.frameAcquired]),
         LatencySegment("Context build", from: [.frameAcquired], to: [.modelCallStarted]),
         LatencySegment("Provider request prep", from: [.modelCallStarted], to: [.modelRequestSent]),
         LatencySegment("Time to first token", from: [.modelRequestSent, .modelCallStarted], to: [.firstToken]),
         LatencySegment("First token -> action parsed", from: [.firstToken], to: [.actionDecided]),
         LatencySegment("Model call -> action parsed", from: [.modelCallStarted], to: [.actionDecided]),
-        LatencySegment("Action handoff (parsed -> executor)", from: [.actionDecided], to: [.actionStarted]),
+        LatencySegment("Action handoff (parsed -> executor)", from: [.actionDecided, .routed], to: [.actionStarted]),
         LatencySegment("Executor -> first input", from: [.actionStarted], to: [.inputDispatched]),
         LatencySegment("Pointer glide (input -> arrival)", from: [.inputDispatched], to: [.pointerArrived]),
         LatencySegment("First input -> action confirmed", from: firstVisible, to: [.actionConfirmed])
@@ -42,12 +46,15 @@ public struct LatencySegment: Sendable, Equatable {
         LatencySegment("Speech onset -> first visible action", from: [.speechOnset], to: firstVisible),
         LatencySegment("Spoken end -> final transcript", from: [.audioSpeechEnd], to: [.transcriptFinal]),
         LatencySegment("Spoken end -> action confirmed", from: [.audioSpeechEnd], to: [.actionConfirmed]),
-        LatencySegment("Capture lag (spoken end -> detected voice end)", from: [.audioSpeechEnd], to: [.voiceEnd]),
+        LatencySegment("Capture lag (spoken end -> detected voice end)", from: [.audioSpeechEnd], to: [.voiceEnd], signed: true),
         LatencySegment("Speculation lead (prewarm -> final transcript)", from: [.prewarmStarted], to: [.transcriptFinal])
     ]
 
+    /// The interval, or nil when an end is missing or the ends belong to different attempts
+    /// (a local attempt that fell back to the model can leave them out of order).
     public func value(in record: LatencyTraceRecord) -> Double? {
-        record.interval(from: from, to: to)
+        guard let interval = record.interval(from: from, to: to), signed || interval >= 0 else { return nil }
+        return interval
     }
 }
 
