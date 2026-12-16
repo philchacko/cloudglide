@@ -134,6 +134,7 @@ public actor ClaudePersistentSession {
         lineData.append(0x0A)
         try Task.checkCancellation()
         try handle.write(lineData)
+        LatencyTrace.current?.mark(.modelRequestSent)
 
         let result: TurnResult = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<TurnResult, Error>) in
@@ -394,7 +395,6 @@ public final class ClaudeSubscriptionProvider: ModelProvider, Sendable {
         do {
             let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
             let trace = LatencyTrace.current
-            trace?.mark(.modelRequestSent)
             let result = try await persistentSession.sendTurn(
                 userText: userPrompt,
                 imageBase64: b64,

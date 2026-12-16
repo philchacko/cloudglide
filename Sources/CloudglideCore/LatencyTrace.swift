@@ -48,12 +48,25 @@ public enum LatencyStage: String, Codable, CaseIterable, Sendable {
     case actionStarted
     /// The first OS-visible effect: a posted event, a pointer glide, an app activation or URL open.
     case inputDispatched
-    /// The pointer reached the action's target.
+    /// The real pointer started moving toward a target.
+    case pointerMoveStarted
+    /// The pointer reached the target of that move.
     case pointerArrived
-    /// The first action finished and reported success.
+    /// The first desktop action finished and reported success.
     case actionConfirmed
     /// The command ended (turn result, local reply, or the transcript needed no action).
     case finished
+}
+
+extension LatencyStage {
+    /// Whether an action counts toward `actionDecided`, `actionStarted` and `actionConfirmed`.
+    /// Waits, overlay annotations and the finish marker produce no desktop input.
+    public static func tracks(_ kind: DesktopActionKind) -> Bool {
+        switch kind {
+        case .wait, .annotate, .clearAnnotations, .finish, .systemNotify: return false
+        default: return true
+        }
+    }
 }
 
 /// Records stage timestamps for one voice command.

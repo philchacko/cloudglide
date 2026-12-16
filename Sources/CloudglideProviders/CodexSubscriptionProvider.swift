@@ -251,7 +251,6 @@ public final class CodexSubscriptionProvider: ModelProvider, Sendable {
                 let userPrompt = DecisionPrompt.buildUserPrompt(context: context)
                 let parserLock = OSAllocatedUnfairLock(initialState: StreamingDecisionParser())
                 let trace = LatencyTrace.current
-                trace?.mark(.modelRequestSent)
                 let streamRes = try await appServer.decide(
                     promptText: userPrompt,
                     imageURL: tempImageURL,

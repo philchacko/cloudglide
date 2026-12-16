@@ -889,6 +889,9 @@ public final class CloudglideViewModel: ObservableObject {
     private let latencySink: (any LatencyTraceSink)?
     private var latencyTrace: LatencyTrace?
     private var latencyTraceCount: UInt64 = 0
+    /// Lets diagnostics switch to another signed-in subscription when the selected one is unavailable.
+    /// The latency benchmark turns it off so its provider stays fixed and no preference is saved.
+    public var allowsProviderAutoSwitch = true
     private var speculationUtterance: UInt64 = 0
     private var endpointCandidate: EndpointCandidate?
 
@@ -940,7 +943,7 @@ public final class CloudglideViewModel: ObservableObject {
     }
 
     private func beginLatencyTrace() {
-        finishLatencyTrace(latencyTrace, outcome: "superseded")
+        abandonCapturedLatencyTrace(outcome: "superseded")
         latencyTrace = nil
         guard latencySink != nil else { return }
         latencyTraceCount &+= 1
@@ -949,6 +952,13 @@ public final class CloudglideViewModel: ObservableObject {
         if onset > 0 { trace.mark(.speechOnset, at: onset) }
         trace.mark(.speechDetected)
         latencyTrace = trace
+    }
+
+    /// Closes the current trace if its utterance never reached the endpoint. Once it has, the decode
+    /// task or the turn owns it and closes it, including across a spoken confirmation.
+    private func abandonCapturedLatencyTrace(outcome: String) {
+        guard let trace = latencyTrace, trace.timestamp(of: .endpointDetected) == nil else { return }
+        finishLatencyTrace(trace, outcome: outcome)
     }
 
     private func finishLatencyTrace(_ trace: LatencyTrace?, outcome: String) {
@@ -1351,6 +1361,7 @@ public final class CloudglideViewModel: ObservableObject {
         decodeTask = nil
         audioCapture.stop()
         cancelSpeculation()
+        abandonCapturedLatencyTrace(outcome: "stopped")
         isListening = false
         hasAudio = false
         audioLevel = 0
@@ -2062,7 +2073,8 @@ public final class CloudglideViewModel: ObservableObject {
         // detected subscriptions), switch automatically to the first signed-in subscription.
         let currentAvailable = healths.first(where: { $0.providerID == selectedProviderID })?.available ?? false
         let bestHealth = healths.first(where: { $0.providerID == best.capabilities.providerID })
-        if !showingWelcome,
+        if allowsProviderAutoSwitch,
+           !showingWelcome,
            epoch == providerEpoch,
            selectedProviderID != OpenCodeGoProvider.id,
            DirectAPI(rawValue: selectedProviderID) == nil,

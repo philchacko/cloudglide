@@ -813,9 +813,9 @@ public actor MacOSInputController: DesktopToolExecutor {
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         )
         if glide.animates {
-            Self.markInputDispatched()
-            try await PointerGlideRunner(glide: glide, source: eventSource).run()
+            try await PointerGlideRunner(glide: glide, source: eventSource, trace: LatencyTrace.current).run()
         } else {
+            LatencyTrace.current?.mark(.pointerMoveStarted)
             postMouse(type: .mouseMoved, at: target, button: .left)
         }
         try await confirmPointer(at: target, repostIfMissing: true)
@@ -1112,12 +1112,14 @@ private final class PointerGlideRunner: @unchecked Sendable {
 
     private let glide: PointerGlide
     private let source: CGEventSource?
+    private let trace: LatencyTrace?
     private let lock = NSLock()
     private var cancelled = false
 
-    init(glide: PointerGlide, source: CGEventSource?) {
+    init(glide: PointerGlide, source: CGEventSource?, trace: LatencyTrace?) {
         self.glide = glide
         self.source = source
+        self.trace = trace
     }
 
     func run() async throws {
@@ -1160,6 +1162,10 @@ private final class PointerGlideRunner: @unchecked Sendable {
         if let previous {
             event.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - previous.x).rounded()))
             event.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - previous.y).rounded()))
+        }
+        if previous == nil, let trace {
+            trace.mark(.pointerMoveStarted)
+            trace.mark(.inputDispatched)
         }
         previous = point
         event.setIntegerValueField(.eventSourceUserData, value: MacOSInputController.syntheticEventMarker)

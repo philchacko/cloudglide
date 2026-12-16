@@ -12,7 +12,7 @@ import CloudglideUI
 //   cloudglide latency-bench pipeline      --corpus <corpus.json> --out <dir> [--runs N] [--chunk-ms 21.3]
 //   cloudglide latency-bench run           --corpus <corpus.json> --out <dir> [--runs N] [--chunk-ms 21.3]
 //
-// `run` launches the full app with recorded audio in place of the microphone: real detector,
+// `run` (which requires --share-screen) launches the full app with recorded audio in place of the microphone: real detector,
 // recognizer, speculation, router, provider, screen capture and input. It performs the commands.
 // `pipeline` is headless and stops at the router (no provider, no input), so it runs anywhere.
 
@@ -61,6 +61,11 @@ struct LatencyBenchOptions {
 
     func selectedItems(_ corpus: LatencyCorpus) -> [LatencyCorpus.Item] {
         guard let only else { return corpus.items }
+        let unknown = only.subtracting(corpus.items.map(\.id))
+        guard unknown.isEmpty, !only.isEmpty else {
+            fputs("--only names utterances that are not in the corpus: \(unknown.sorted().joined(separator: ", "))\n", stderr)
+            exit(2)
+        }
         return corpus.items.filter { only.contains($0.id) }
     }
 }
@@ -149,7 +154,7 @@ enum LatencyBenchAudio {
 
     static func synthesize(_ item: LatencyCorpus.Item, voice: String, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let temp = url.deletingPathExtension().appendingPathExtension("tmp.wav")
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("cloudglide-say-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: temp) }
         guard run("/usr/bin/say", ["-v", voice, "-o", temp.path, "--file-format=WAVE", "--data-format=LEI16@16000", item.text]) != nil else {
             throw PCMWave.Error.invalid("say failed for \(item.id) with voice \(voice)")
@@ -378,7 +383,7 @@ enum LatencyPipelineBench {
             if let record = utterance.trace.finish(outcome: outcome) { sink.record(record) }
         }
 
-        try? capture.start(callbacks: .init(
+        let callbacks = AudioCaptureService.Callbacks(
             onSpeechStart: {
                 if let previous = current { finish(previous, "superseded") }
                 traceCount &+= 1
@@ -452,7 +457,13 @@ enum LatencyPipelineBench {
                     finish(utterance, "routed")
                 }
             }
-        ))
+        )
+        do {
+            try capture.start(callbacks: callbacks)
+        } catch {
+            fputs("Could not start the replayed capture: \(error.localizedDescription)\n", stderr)
+            exit(2)
+        }
 
         print("Recognizer: \(await stt.currentModelOption().displayName) on \(backend)")
         var results: [LatencyBenchItemResult] = []
@@ -463,22 +474,44 @@ enum LatencyPipelineBench {
                 replay.enqueue([Float](repeating: 0, count: LatencyBenchAudio.leadSamples) + samples)
                 let deadline = MonotonicClock.nowMs() + options.timeoutSeconds * 1_000
                 var quietSince: Double?
+                var timedOut = true
                 while MonotonicClock.nowMs() < deadline {
                     try? await Task.sleep(for: .milliseconds(20))
                     let settled = replay.currentPlayback?.finished == true && collector.count > before && (current?.done ?? true)
                     if settled {
                         quietSince = quietSince ?? MonotonicClock.nowMs()
-                        if MonotonicClock.nowMs() - quietSince! >= 600 { break }
+                        if MonotonicClock.nowMs() - quietSince! >= 600 { timedOut = false; break }
                     } else {
                         quietSince = nil
                     }
                 }
+                let playback = replay.currentPlayback
+                if timedOut {
+                    replay.cancel()
+                    capture.stop()
+                    if let utterance = current { finish(utterance, "timed-out") }
+                    current = nil
+                    do {
+                        try capture.start(callbacks: callbacks)
+                    } catch {
+                        fputs("Could not restart the replayed capture: \(error.localizedDescription)\n", stderr)
+                        exit(2)
+                    }
+                }
                 let records = collector.records(from: before)
-                let truth = LatencyBenchAudio.groundTruth(replay.currentPlayback, voiced: PCMWave.voicedRange(samples))
+                let truth = LatencyBenchAudio.groundTruth(playback, voiced: PCMWave.voicedRange(samples))
                 let trace = LatencyBenchAudio.primary(records)?.adding(truth)
+                let error: String?
+                if timedOut {
+                    error = "timed out after \(Int(options.timeoutSeconds)) s"
+                } else if trace?.attributes["transcript"] == nil {
+                    error = "no transcript (\(trace?.outcome ?? "no trace"))"
+                } else {
+                    error = nil
+                }
                 results.append(LatencyBenchItemResult(
                     id: item.id, run: run, language: item.language, action: item.action, expectedRoute: item.expectedRoute,
-                    text: item.text, trace: trace, traceCount: records.count, error: records.isEmpty ? "timed out" : nil
+                    text: item.text, trace: trace, traceCount: records.count, error: error
                 ))
                 let e2e = trace.flatMap { LatencySegment("", from: [.audioSpeechEnd], to: [.transcriptFinal]).value(in: $0) }
                 print("\(item.id) run \(run): '\(trace?.attributes["transcript"] ?? "-")' route=\(trace?.attributes["route"] ?? "-") prewarm=\(trace?.attributes["prewarm"] ?? "-") spoken end -> transcript \(e2e.map { String(format: "%.0f ms", $0) } ?? "-")")
@@ -502,8 +535,9 @@ enum LatencyPipelineBench {
             fputs("Could not write results: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
-        let misrouted = results.filter { $0.route != nil && $0.route != $0.expectedRoute }.count
-        print("Utterances routed differently than expected: \(misrouted) of \(results.count)")
-        exit(results.allSatisfy { $0.trace != nil } ? 0 : 1)
+        let misrouted = results.filter { $0.route != $0.expectedRoute }.count
+        let failed = results.filter { $0.error != nil }.count
+        print("Utterances routed differently than expected: \(misrouted) of \(results.count); failed: \(failed)")
+        exit(failed == 0 && misrouted == 0 ? 0 : 1)
     }
 }

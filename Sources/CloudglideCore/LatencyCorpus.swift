@@ -106,15 +106,19 @@ public enum PCMWave {
                 channels = u16(body + 2)
                 rate = u32(body + 4)
                 bits = u16(body + 14)
-                if format == 0xFFFE, size >= 26 { format = u16(body + 24) }
+                if format == 0xFFFE {
+                    guard end - body >= 26 else { throw Error.invalid("Truncated WAVE_FORMAT_EXTENSIBLE header") }
+                    format = u16(body + 24)
+                }
             } else if id == "data" {
+                guard body + size <= bytes.count else { throw Error.invalid("Truncated data chunk") }
                 payload = body..<end
             }
             offset = body + size + (size & 1)
         }
         guard let payload, channels > 0, rate > 0, bits > 0 else { throw Error.invalid("Missing fmt or data chunk") }
         let width = bits / 8
-        guard (format == 1 && [1, 2, 3, 4].contains(width)) || (format == 3 && (width == 4 || width == 8)) else {
+        guard bits % 8 == 0, (format == 1 && [1, 2, 3, 4].contains(width)) || (format == 3 && (width == 4 || width == 8)) else {
             throw Error.invalid("Unsupported WAVE encoding (format \(format), \(bits) bit)")
         }
         let frameBytes = width * channels

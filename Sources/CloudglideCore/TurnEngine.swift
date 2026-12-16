@@ -714,8 +714,8 @@ public actor TurnEngine {
             }
             let decideMs = MonotonicClock.nowMs() - decideStartMs
             trace?.mark(.modelResponseComplete, at: decideStartMs + decideMs)
-            if decision.actions.contains(where: { $0.kind != .finish }) {
-                trace?.mark(.actionDecided, at: decideStartMs + decideMs)
+            if let trace, decision.actions.contains(where: { LatencyStage.tracks($0.kind) }) {
+                trace.mark(.actionDecided, at: decideStartMs + decideMs)
             }
 
             if isCancelled(epoch: epoch) {
@@ -1133,7 +1133,7 @@ public actor TurnEngine {
                     intentToFirstActionSamples.append(MonotonicClock.nowMs() - turnStartMs)
                 }
 
-                if action.kind != .wait { trace?.mark(.actionStarted) }
+                if LatencyStage.tracks(action.kind) { trace?.mark(.actionStarted) }
                 await setState(.acting(label: action.reason.isEmpty ? decision.statusLabel : action.reason))
                 await emit(.actionStarted(action, screenPoint: screenPoint))
 
@@ -1226,7 +1226,7 @@ public actor TurnEngine {
                     )
                 }
                 if isCancelled(epoch: epoch) { break }
-                if outcome.succeeded { trace?.mark(.actionConfirmed) }
+                if outcome.succeeded, LatencyStage.tracks(action.kind) { trace?.mark(.actionConfirmed) }
                 allOutcomes.append(outcome)
                 await emit(.actionCompleted(outcome))
                 if outcome.cancelled {
@@ -2253,7 +2253,7 @@ public actor TurnEngine {
                   !(await streamState.hasDispatchedAction()) else {
                 return
             }
-            trace?.mark(.actionDecided)
+            if LatencyStage.tracks(action.kind) { trace?.mark(.actionDecided) }
 
             let fingerprint = ActionFingerprint(action: action, frame: frame)
             if Self.duplicateSkipReason(
@@ -2310,7 +2310,7 @@ public actor TurnEngine {
 
             // Record true TTFA the instant the streamed action launches cursor/execution!
             intentToFirstActionSamples.append(MonotonicClock.nowMs() - turnStartMs)
-            trace?.mark(.actionStarted)
+            if LatencyStage.tracks(action.kind) { trace?.mark(.actionStarted) }
             await streamState.markFirstActionRecorded()
 
             let label = action.reason.isEmpty ? action.kind.rawValue : action.reason
@@ -2393,7 +2393,7 @@ public actor TurnEngine {
                     outcome = try await LatencyTrace.$current.withValue(trace) {
                         try await desktopExec.execute(action: action, frame: frame, mapper: mapper)
                     }
-                    if outcome.succeeded { trace?.mark(.actionConfirmed) }
+                    if outcome.succeeded, LatencyStage.tracks(action.kind) { trace?.mark(.actionConfirmed) }
                 } catch {
                     outcome = ActionOutcome(
                         actionID: action.id,

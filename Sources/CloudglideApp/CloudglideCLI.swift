@@ -87,7 +87,7 @@ struct CloudglideCLI {
           cloudglide latency-bench prepare-audio --corpus <json>  Synthesize missing benchmark recordings with say
           cloudglide latency-bench record --corpus <json>         Record the benchmark utterances with your voice
           cloudglide latency-bench pipeline --corpus <json>       Replay recordings through detection, transcription and routing
-          cloudglide latency-bench run --corpus <json>            Replay recordings through the full app and perform the commands
+          cloudglide latency-bench run --share-screen --corpus <json>  Replay recordings through the full app and perform the commands
           cloudglide memory list                                 Inspect stored preferences, global notes, and tasks
           cloudglide memory add <scope> <k> <v>                  Save preference|global|task memory entry
           cloudglide memory search <query>                       Full-text search memory store
@@ -126,6 +126,11 @@ struct CloudglideCLI {
     /// then writes the latency report and quits. See scripts/latency/README.md.
     @MainActor
     static func launchLatencyBench(args: [String]) {
+        guard args.contains("--share-screen") else {
+            fputs("Blocked: 'cloudglide latency-bench run' performs the corpus commands and sends the screen to the model provider.\n", stderr)
+            fputs("Pass --share-screen to authorize it.\n", stderr)
+            exit(2)
+        }
         let session = LatencyBenchSession.make(args: args)
         let memoryStore: MemoryStore
         do {

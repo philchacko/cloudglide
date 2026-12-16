@@ -16,9 +16,9 @@ public struct LatencySegment: Sendable, Equatable {
         self.signed = signed
     }
 
-    /// The first visible action is the first OS-visible input. Executors that do not report it
-    /// (test doubles) fall back to the moment the engine handed the action over.
-    public static let firstVisible: [LatencyStage] = [.inputDispatched, .actionStarted]
+    /// The first visible action is the first OS-visible input reported by the executor. A command
+    /// whose executor never reported one (a rejected or failed attempt) has no end-to-end value.
+    public static let firstVisible: [LatencyStage] = [.inputDispatched]
 
     /// Consecutive stages; together they add up to the end-to-end time for a typical turn.
     public static let stageBreakdown: [LatencySegment] = [
@@ -35,7 +35,7 @@ public struct LatencySegment: Sendable, Equatable {
         LatencySegment("Model call -> action parsed", from: [.modelCallStarted], to: [.actionDecided]),
         LatencySegment("Action handoff (parsed -> executor)", from: [.actionDecided, .routed], to: [.actionStarted]),
         LatencySegment("Executor -> first input", from: [.actionStarted], to: [.inputDispatched]),
-        LatencySegment("Pointer glide (input -> arrival)", from: [.inputDispatched], to: [.pointerArrived]),
+        LatencySegment("Pointer glide (move start -> arrival)", from: [.pointerMoveStarted], to: [.pointerArrived]),
         LatencySegment("First input -> action confirmed", from: firstVisible, to: [.actionConfirmed])
     ]
 

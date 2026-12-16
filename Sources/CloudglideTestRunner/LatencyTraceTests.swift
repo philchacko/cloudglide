@@ -85,22 +85,25 @@ enum LatencyTraceTests {
         }
         let model = record(1, route: "model", marks: [
             .audioSpeechEnd: 0, .voiceEnd: 20, .endpointDetected: 440, .transcriptFinal: 445, .routed: 446,
-            .turnStarted: 447, .frameAcquired: 480, .modelCallStarted: 500, .actionDecided: 1300, .actionStarted: 1310
+            .turnStarted: 447, .frameAcquired: 480, .modelCallStarted: 500, .actionDecided: 1300, .actionStarted: 1310,
+            .inputDispatched: 1350
         ])
+        let rejected = record(5, route: "model", marks: [.audioSpeechEnd: 0, .actionStarted: 900])
         let local = record(2, route: "local", marks: [
             .audioSpeechEnd: 0, .voiceEnd: 20, .endpointDetected: 440, .transcriptFinal: 441, .routed: 442,
             .actionStarted: 442, .inputDispatched: 470, .actionConfirmed: 520
         ])
         let e2e = LatencySegment.endToEnd[0]
-        try expectEqual(e2e.value(in: model), 1310, "Without an executor report the handoff is the first visible action")
+        try expectEqual(e2e.value(in: model), 1350)
         try expectEqual(e2e.value(in: local), 470)
+        try expect(e2e.value(in: rejected) == nil, "An attempt that posted no input has no first visible action")
         let groups = LatencyReport.groups([model, local])
         try expectEqual(groups.map(\.group), ["all", "local", "model"])
         let all = groups[0].endToEnd.first { $0.name == e2e.name }
         try expectEqual(all?.summary.count, 2)
         try expectEqual(all?.summary.p50Ms, 470, "Nearest-rank p50 of two samples is the lower one")
-        try expectEqual(all?.summary.p95Ms, 1310)
-        try expect(LatencyReport.markdown(groups).contains("| Spoken end -> first visible action | 2 | 470 | 1310 |"))
+        try expectEqual(all?.summary.p95Ms, 1350)
+        try expect(LatencyReport.markdown(groups).contains("| Spoken end -> first visible action | 2 | 470 | 1350 |"))
         let fallback = record(3, route: "local-then-model", marks: [.voiceEnd: 0, .routed: 400, .actionStarted: 401, .actionDecided: 2_000])
         try expect(LatencySegment.stageBreakdown.first { $0.name.hasPrefix("Action handoff") }?.value(in: fallback) == nil,
                    "Stages from a local attempt and the model fallback are not subtracted")
@@ -133,10 +136,15 @@ enum LatencyTraceTests {
         let mono = try PCMWave.decode(data)
         try expectEqual(mono.count, 1_600, "100 ms resampled to 16 kHz")
         try expectApprox(Double(mono[800]), 0.2, accuracy: 0.0001, "Channels are averaged")
-        do {
-            _ = try PCMWave.decode(Data("not a wave".utf8))
-            throw TestFailure(message: "Garbage must not decode")
-        } catch is PCMWave.Error {}
+        let truncatedHeader = Data(Array("RIFF".utf8) + [0, 0, 0, 0] + Array("WAVEfmt ".utf8) + [16, 0, 0, 0] + [0xFE, 0xFF, 1, 0])
+        let extensibleWithoutSubformat = Data(Array("RIFF".utf8) + [0, 0, 0, 0] + Array("WAVEfmt ".utf8) + [16, 0, 0, 0]
+            + [0xFE, 0xFF, 1, 0, 0x80, 0x3E, 0, 0, 0, 0x7D, 0, 0, 2, 0, 16, 0])
+        for invalid in [Data("not a wave".utf8), truncatedHeader, extensibleWithoutSubformat, data.prefix(data.count - 3)] {
+            do {
+                _ = try PCMWave.decode(invalid)
+                throw TestFailure(message: "A malformed or truncated file must not decode")
+            } catch is PCMWave.Error {}
+        }
     }
 
     static func committedCorpusRoutesAsLabelled() throws {

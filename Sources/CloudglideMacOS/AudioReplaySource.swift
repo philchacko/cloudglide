@@ -47,6 +47,14 @@ public final class AudioReplaySource: @unchecked Sendable {
         playback = nil
     }
 
+    /// Drops the rest of the queued utterance; idle noise follows.
+    public func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        pending = []
+        cursor = 0
+    }
+
     public var currentPlayback: Playback? {
         lock.lock()
         defer { lock.unlock() }
